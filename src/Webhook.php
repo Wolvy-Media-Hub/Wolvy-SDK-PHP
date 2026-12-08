@@ -38,11 +38,13 @@ final class Webhook
     public static function verify(
         string $rawBody,
         ?string $signatureHeader,
+        #[\SensitiveParameter]
         string $secret,
         int $tolerance = self::DEFAULT_TOLERANCE,
         ?int $now = null
     ): WebhookEvent {
-        if ($secret === '') {
+        $secretValue = Sensitive::take($secret); // out of stack traces on PHP < 8.2 too
+        if ($secretValue === '') {
             throw new InvalidArgumentException('The webhook signing secret is empty.');
         }
         if ($signatureHeader === null || trim($signatureHeader) === '') {
@@ -67,7 +69,7 @@ final class Webhook
             ), $signatureHeader);
         }
 
-        $expected = hash_hmac('sha256', $timestamp . '.' . $rawBody, $secret);
+        $expected = hash_hmac('sha256', $timestamp . '.' . $rawBody, $secretValue);
         $matched = false;
         foreach ($signatures as $signature) {
             if (hash_equals($expected, strtolower($signature))) {
@@ -93,13 +95,18 @@ final class Webhook
      * Builds a Wolvy-Signature value for a body, the way Wolvy does. For testing your own
      * receiver; Wolvy itself signs real deliveries.
      */
-    public static function sign(string $rawBody, string $secret, ?int $timestamp = null): string
-    {
-        if ($secret === '') {
+    public static function sign(
+        string $rawBody,
+        #[\SensitiveParameter]
+        string $secret,
+        ?int $timestamp = null
+    ): string {
+        $secretValue = Sensitive::take($secret);
+        if ($secretValue === '') {
             throw new InvalidArgumentException('The webhook signing secret is empty.');
         }
         $t = (string) ($timestamp !== null ? $timestamp : time());
-        return 't=' . $t . ',v1=' . hash_hmac('sha256', $t . '.' . $rawBody, $secret);
+        return 't=' . $t . ',v1=' . hash_hmac('sha256', $t . '.' . $rawBody, $secretValue);
     }
 
     /**
@@ -119,7 +126,7 @@ final class Webhook
             $key = trim($pair[0]);
             $value = trim($pair[1]);
             if ($key === 't') {
-                $timestamp = preg_match('/^\d{1,12}$/', $value) === 1 ? $value : null;
+                $timestamp = preg_match('/^\d{1,12}$/D', $value) === 1 ? $value : null;
             } elseif ($key === 'v1' && $value !== '') {
                 $signatures[] = $value;
             }

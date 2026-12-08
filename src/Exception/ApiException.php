@@ -65,6 +65,9 @@ class ApiException extends \RuntimeException implements WolvyException
             $message = isset($error['message']) && is_string($error['message']) && $error['message'] !== ''
                 ? $error['message']
                 : 'The Wolvy API answered HTTP ' . $status . '.';
+        } elseif ($status >= 300 && $status < 400) {
+            $message = 'The Wolvy API answered HTTP ' . $status . ', a redirect. The SDK does not follow redirects, '
+                . 'so your API key and request are never sent to another address: check base_url.';
         } else {
             $message = 'The Wolvy API answered HTTP ' . $status . ' without a JSON error body.';
         }

@@ -121,7 +121,7 @@ abstract class AbstractService
      */
     protected static function integer($value, string $what, int $min = 1): string
     {
-        if (is_string($value) && preg_match('/^\d{1,18}$/', $value) === 1) {
+        if (is_string($value) && preg_match('/^\d{1,18}$/D', $value) === 1) {
             $value = (int) $value;
         }
         if (!is_int($value) || $value < $min) {

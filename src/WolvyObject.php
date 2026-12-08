@@ -53,6 +53,7 @@ class WolvyObject implements \ArrayAccess, \Countable, \IteratorAggregate, \Json
         'webhook_delivery'   => Model\WebhookDelivery::class,
         'usage_threshold'    => Model\UsageThreshold::class,
         'payment'            => Model\Payment::class,
+        'downloads_revoked'  => Model\DownloadsRevoked::class,
     ];
 
     /** @var array<string|int,mixed> converted values */

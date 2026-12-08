@@ -1,6 +1,6 @@
 <?php
 /**
- * Integration suite: the SDK against a real, local copy of the Developer API (Wolvy-APIs) and its
+ * Integration suite: the SDK against a real, local copy of the Developer API and its
  * database. Every documented endpoint is called once at least.
  *
  *     WOLVY_IT_FIXTURE=/path/fixture.json php tests/run.php integration
@@ -13,7 +13,7 @@
  * sessions of the newest video, the last one never played).
  *
  * Optional:
- *  - WOLVY_IT_WEBHOOK_WORKER: a shell command that runs the API's workers/webhook_dispatch.php
+ *  - WOLVY_IT_WEBHOOK_WORKER: a shell command that runs the API's webhook delivery worker
  *    once, and WOLVY_IT_UPSTREAM_LOG: the log of tests/integration/fake_upstream.php, which
  *    receives the deliveries (and answers the API's media-server and source-URL calls). Without
  *    them the real-delivery checks are skipped.
@@ -260,7 +260,7 @@ T::run('a lost answer is retried with the same key and replayed', function () us
     }
 });
 
-T::run('a failed POST gives its key back (wave 4)', function () use ($wolvy, $rec) {
+T::run('a failed POST gives its key back', function () use ($wolvy, $rec) {
     $key = 'sdk-it-' . bin2hex(random_bytes(8));
     T::throws(function () use ($wolvy, $key) { $wolvy->folders->create(['name' => 'Released key', 'parent_id' => 999999], ['idempotency_key' => $key]); }, InvalidRequestException::class, 'POST with a bad parent_id fails (400 folder_not_found)', function ($e) {
         return $e->getErrorCode() === 'folder_not_found' && $e->getParam() === 'parent_id';
@@ -284,7 +284,7 @@ T::run('authentication and scopes', function () use ($make, $fx) {
     T::throws(function () use ($make) { $make('wv_live_short')->account->retrieve(); }, AuthenticationException::class, '401 invalid_api_key for a malformed key');
     $limited = $make($fx['api_key_limited']);
     T::ok(count($limited->videos->list(['limit' => 1])) === 1, 'the videos:read key can list videos');
-    T::throws(function () use ($limited) { $limited->folders->create(['name' => 'nope']); }, PermissionException::class, '403 insufficient_scope, with the rate-limit numbers (wave 4)', function ($e) {
+    T::throws(function () use ($limited) { $limited->folders->create(['name' => 'nope']); }, PermissionException::class, '403 insufficient_scope, with the rate-limit numbers', function ($e) {
         return $e->getErrorCode() === 'insufficient_scope' && strpos($e->getMessage(), 'videos:write') !== false
             && $e->getRateLimit() !== null && $e->getRateLimit()->limit === 600;
     });
@@ -307,7 +307,7 @@ T::run('429 rate_limit_exceeded', function () use ($make, $fx) {
     $rate = $limited->getRateLimit();
     T::ok($limited->getErrorCode() === 'rate_limit_exceeded' && $limited->getHttpStatus() === 429, '429 rate_limit_exceeded');
     T::ok($limited->getRetryAfter() >= 1 && $limited->getRetryAfter() <= 60, 'Retry-After is the seconds to the next minute', (string) $limited->getRetryAfter());
-    T::ok($rate !== null && $rate->limit === 3 && $rate->remaining === 0 && $rate->dailyLimit === 100000 && $rate->reset >= time(), 'the 429 carries X-RateLimit-* too (wave 4)', json_encode($rate ? $rate->toArray() : null));
+    T::ok($rate !== null && $rate->limit === 3 && $rate->remaining === 0 && $rate->dailyLimit === 100000 && $rate->reset >= time(), 'the 429 carries X-RateLimit-* too', json_encode($rate ? $rate->toArray() : null));
 
     if (getenv('WOLVY_IT_SKIP_429_WAIT')) {
         echo '  (skipped: waiting out a real Retry-After)', PHP_EOL;
@@ -498,7 +498,7 @@ T::run('sessions, viewers, security events', function () use ($wolvy, $fx, $V, $
             T::same($e->getErrorCode(), 'viewer_not_found', 'GET /v1/viewers/{viewer_id}: 404 viewer_not_found until the hourly rebuild');
         }
     } catch (ServerException $e) {
-        T::same($e->getErrorCode(), 'service_unavailable', 'viewer routes: 503 "not available yet" on this database');
+        T::same($e->getErrorCode(), 'service_unavailable', 'viewer routes: 503 service_unavailable on this database');
     }
 
     $events = $wolvy->securityEvents->list();
@@ -527,7 +527,7 @@ T::run('POST /v1/webhook-endpoints/{id}/test, delivered by the API\'s worker, ve
         return;
     }
     exec($worker . ' 2>&1', $output, $exit);
-    T::same($exit, 0, 'the API\'s workers/webhook_dispatch.php ran');
+    T::same($exit, 0, 'the API\'s webhook delivery worker ran');
 
     $received = [];
     foreach (file($log, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) as $line) {

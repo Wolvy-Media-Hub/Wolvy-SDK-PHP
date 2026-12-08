@@ -21,7 +21,8 @@ class PlaybackService extends AbstractService
      * `idempotency_key` in $opts only if you really want a replayable mint.
      *
      * @param array<string,mixed> $params viewer_id (required, 1-64), ttl_seconds (60-86400,
-     *        default 21600)
+     *        default 21600), allow_download (true for the account's number of days, 1-30 for
+     *        fewer, false for none: offline downloads in your own app, default false)
      * @param array<string,mixed> $opts
      */
     public function createToken(string $videoId, array $params, array $opts = []): PlaybackToken

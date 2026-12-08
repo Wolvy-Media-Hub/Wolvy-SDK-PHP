@@ -108,3 +108,43 @@ T::run('event payloads are typed', function () use ($SECRET) {
     T::ok(in_array('usage.threshold_reached', WebhookEvent::SUBSCRIBABLE, true) && !in_array('webhook.test', WebhookEvent::SUBSCRIBABLE, true), 'SUBSCRIBABLE lists the API\'s eight events, not webhook.test');
     T::same(count(WebhookEvent::SUBSCRIBABLE), 8, 'eight subscribable events');
 });
+
+T::run('secrets stay out of stack traces', function () use ($SECRET, $T, $BODY) {
+    // PHP 7.4 to 8.1 ignore #[\SensitiveParameter]: the values must already be gone from the
+    // parameters. A SensitiveParameterValue (8.2+) is opened below to check exactly that.
+    $saved = ini_get('zend.exception_ignore_args');
+    ini_set('zend.exception_ignore_args', '0'); // arguments recorded in traces, as on many dev setups
+    try {
+        $calls = [
+            'Webhook::verify()'    => function () use ($SECRET, $T, $BODY) { Webhook::verify($BODY, "t={$T},v1=" . str_repeat('0', 64), $SECRET, 300, $T); },
+            'Wolvy::verifyWebhook()' => function () use ($SECRET, $T, $BODY) { Wolvy::verifyWebhook($BODY, "t={$T},v1=" . str_repeat('0', 64), $SECRET, 300, $T); },
+            '\Wolvy\verifyWebhook()' => function () use ($SECRET, $T, $BODY) { \Wolvy\verifyWebhook($BODY, "t={$T},v1=" . str_repeat('0', 64), $SECRET, 300, $T); },
+            'Wolvy::signViewerToken()' => function () use ($SECRET) { Wolvy::signViewerToken('', 600, $SECRET, 'vidA1'); },
+            'new Client()'         => function () use ($SECRET) { new \Wolvy\Client('k', ['webhook_secret' => $SECRET, 'timeout' => 0]); },
+        ];
+        foreach ($calls as $label => $call) {
+            try {
+                $call();
+                T::ok(false, "{$label}: expected an exception");
+            } catch (\Throwable $e) {
+                // The arguments of every frame, as an error tracker would record them.
+                $args = '';
+                $redacted = 0;
+                foreach ($e->getTrace() as $frame) {
+                    foreach (isset($frame['args']) ? $frame['args'] : [] as $arg) {
+                        if (PHP_VERSION_ID >= 80200 && $arg instanceof \SensitiveParameterValue) {
+                            $arg = $arg->getValue(); // what PHP 7.4 to 8.1 would record
+                        }
+                        if ($arg === '[redacted]') {
+                            $redacted++;
+                        }
+                        $args .= is_object($arg) ? get_class($arg) : json_encode($arg);
+                    }
+                }
+                T::ok($redacted > 0 && strpos($args . $e->getTraceAsString(), $SECRET) === false, "{$label}: the secret is not in the exception's trace, even without #[\SensitiveParameter]", $args);
+            }
+        }
+    } finally {
+        ini_set('zend.exception_ignore_args', (string) $saved);
+    }
+});

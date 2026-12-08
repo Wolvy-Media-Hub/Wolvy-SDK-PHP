@@ -28,7 +28,7 @@ use Wolvy\Client;
  * @method static \Wolvy\Service\SecurityEventsService    securityEvents()
  * @method static \Wolvy\Service\WebhookEndpointsService  webhookEndpoints()
  * @method static \Wolvy\Service\WebhookDeliveriesService webhookDeliveries()
- * @method static string signViewerToken(string|int $viewerId, int $ttlSeconds, string $video)
+ * @method static string signViewerToken(string|int $viewerId, int $ttlSeconds, string $video, bool|int|null $allowDownload = null)
  * @method static \Wolvy\Model\WebhookEvent verifyWebhook(string $rawBody, ?string $signatureHeader, int $tolerance = 300)
  * @method static string embedUrl(string $videoId, ?string $viewerToken = null)
  * @method static int accountId()

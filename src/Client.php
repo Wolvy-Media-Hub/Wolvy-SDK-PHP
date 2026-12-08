@@ -56,7 +56,7 @@ use Wolvy\Model\WebhookEvent;
 class Client
 {
     /** This SDK's version, sent in the User-Agent. */
-    const VERSION = '2.0.0';
+    const VERSION = '2.1.0';
 
     const DEFAULT_BASE_URL = 'https://api.wolvy.net/v1';
 
@@ -99,10 +99,28 @@ class Client
     /** Per-call options (the last argument of every service method). */
     const REQUEST_OPTIONS = ['idempotency_key', 'timeout', 'connect_timeout', 'max_retries', 'headers'];
 
-    /** @var string|null */
-    private $apiKey;
+    const NOT_SERIALISABLE = 'A Wolvy client cannot be serialised; build it again from configuration.';
 
-    /** @var array<string,mixed> */
+    /** A chapter or moment, which the API addresses by its position in the video's sorted list. */
+    const BY_POSITION = '#/videos/[^/]+/(?:chapters|moments)/[^/]+/?$#D';
+
+    /**
+     * The API key and the two secrets of every client, kept outside the client's own properties:
+     * var_dump(), print_r(), var_export(), (array) casts and dumpers that read properties
+     * directly (Symfony VarDumper, so Laravel's dd() and dump()) never see them. Indexed by
+     * $secretsId; the entry is removed when the client is destroyed.
+     *
+     * @var array<int,array{api_key: string|null, viewer_sign_secret: string|null, webhook_secret: string|null}>
+     */
+    private static $secrets = [];
+
+    /** @var int */
+    private static $lastSecretsId = 0;
+
+    /** @var int|null this client's entry in self::$secrets */
+    private $secretsId;
+
+    /** @var array<string,mixed> the options, without viewer_sign_secret and webhook_secret */
     private $options;
 
     /** @var TransportInterface */
@@ -125,7 +143,10 @@ class Client
      *   - timeout            (float)   seconds for a whole request, default 80
      *   - connect_timeout    (float)   seconds to connect, default 10
      *   - max_retries        (int)     retries after a network error, a 5xx, a 429 or a 409
-     *                                  request_in_progress; default 2 (0 turns retrying off)
+     *                                  request_in_progress; default 2 (0 turns retrying off). A
+     *                                  DELETE, and a PATCH to a chapter or moment, is retried
+     *                                  only after a 429 or a connection that never carried it
+     *                                  (see the README)
      *   - max_retry_delay    (float)   longest wait honoured, in seconds, default 60. A 429 that
      *                                  asks for longer (the daily limit) is thrown at once.
      *   - viewer_sign_secret (string)  for signViewerToken()
@@ -138,66 +159,90 @@ class Client
      *
      * @throws InvalidArgumentException on an unknown option or a bad value
      */
-    public function __construct(?string $apiKey = null, array $options = [])
-    {
-        if ($apiKey === '') {
-            $apiKey = null; // an unset environment variable: helpers still work, API calls say so
+    public function __construct(
+        #[\SensitiveParameter]
+        ?string $apiKey = null,
+        #[\SensitiveParameter]
+        array $options = []
+    ) {
+        // The key and the options (which may hold the secrets) are moved out of the parameters
+        // first, so no exception thrown below carries them in its trace, on any PHP version.
+        $key = Sensitive::take($apiKey);
+        $given = Sensitive::take($options);
+        if ($key === '') {
+            $key = null; // an unset environment variable: helpers still work, API calls say so
         }
-        if ($apiKey !== null && preg_match('/\s/', $apiKey) === 1) {
-            throw new InvalidArgumentException('The API key contains whitespace.');
+        // A key is printable ASCII without spaces; anything else cannot travel in a header.
+        if ($key !== null && preg_match('/[^\x21-\x7e]/', $key) === 1) {
+            throw new InvalidArgumentException('The API key contains whitespace or other characters an API key never has.');
         }
-        $unknown = array_diff(array_keys($options), array_keys(self::DEFAULT_OPTIONS));
+        $unknown = array_diff(array_keys($given), array_keys(self::DEFAULT_OPTIONS));
         if ($unknown !== []) {
             throw new InvalidArgumentException('Unknown client option(s): ' . implode(', ', $unknown) . '.');
         }
-        $options = array_merge(self::DEFAULT_OPTIONS, $options);
+        $settings = array_merge(self::DEFAULT_OPTIONS, $given);
 
-        if (!is_string($options['base_url']) || preg_match('#^https?://[^/\s]+#i', $options['base_url']) !== 1) {
+        if (!is_string($settings['base_url']) || preg_match('#^https?://[^/\s]+[^\s\x00-\x1f\x7f]*$#iD', $settings['base_url']) !== 1) {
             throw new InvalidArgumentException('base_url must be an absolute http(s) URL, like https://api.wolvy.net/v1.');
         }
-        $options['base_url'] = rtrim($options['base_url'], '/');
+        // Every request carries the API key: plain http:// only for a server on this machine.
+        $scheme = strtolower((string) parse_url($settings['base_url'], PHP_URL_SCHEME));
+        $host = strtolower((string) parse_url($settings['base_url'], PHP_URL_HOST));
+        if ($scheme !== 'https' && !($scheme === 'http' && in_array($host, ['localhost', '127.0.0.1', '[::1]'], true))) {
+            throw new InvalidArgumentException(
+                'base_url must start with https:// so the API key is never sent unencrypted '
+                . '(http:// is accepted only for localhost, 127.0.0.1 and [::1]).'
+            );
+        }
+        $settings['base_url'] = rtrim($settings['base_url'], '/');
         foreach (['timeout', 'connect_timeout'] as $name) {
-            if (!is_numeric($options[$name]) || (float) $options[$name] <= 0) {
+            if (!is_numeric($settings[$name]) || (float) $settings[$name] <= 0) {
                 throw new InvalidArgumentException("{$name} must be a number of seconds above 0.");
             }
-            $options[$name] = (float) $options[$name];
+            $settings[$name] = (float) $settings[$name];
         }
-        if (!is_int($options['max_retries']) || $options['max_retries'] < 0) {
+        if (!is_int($settings['max_retries']) || $settings['max_retries'] < 0) {
             throw new InvalidArgumentException('max_retries must be an integer, 0 or more.');
         }
-        if (!is_numeric($options['max_retry_delay']) || (float) $options['max_retry_delay'] < 0) {
+        if (!is_numeric($settings['max_retry_delay']) || (float) $settings['max_retry_delay'] < 0) {
             throw new InvalidArgumentException('max_retry_delay must be a number of seconds, 0 or more.');
         }
-        $options['max_retry_delay'] = (float) $options['max_retry_delay'];
+        $settings['max_retry_delay'] = (float) $settings['max_retry_delay'];
         foreach (['viewer_sign_secret', 'webhook_secret', 'ca_bundle'] as $name) {
-            if ($options[$name] === '') {
-                $options[$name] = null; // an unset environment variable reads as ''
+            if ($settings[$name] === '') {
+                $settings[$name] = null; // an unset environment variable reads as ''
             }
-            if ($options[$name] !== null && !is_string($options[$name])) {
+            if ($settings[$name] !== null && !is_string($settings[$name])) {
                 throw new InvalidArgumentException("{$name} must be a string.");
             }
         }
-        if ($options['account_id'] === '') {
-            $options['account_id'] = null;
+        if ($settings['account_id'] === '') {
+            $settings['account_id'] = null;
         }
-        if ($options['account_id'] !== null) {
-            if (!(is_int($options['account_id']) && $options['account_id'] > 0)
-                && !(is_string($options['account_id']) && preg_match('/^[1-9]\d{0,18}$/', $options['account_id']) === 1)) {
+        if ($settings['account_id'] !== null) {
+            if (!(is_int($settings['account_id']) && $settings['account_id'] > 0)
+                && !(is_string($settings['account_id']) && preg_match('/^[1-9]\d{0,18}$/D', $settings['account_id']) === 1)) {
                 throw new InvalidArgumentException('account_id must be a positive integer (the `id` of GET /v1/account).');
             }
-            $options['account_id'] = (int) $options['account_id'];
+            $settings['account_id'] = (int) $settings['account_id'];
         }
-        if ($options['transport'] !== null && !$options['transport'] instanceof TransportInterface) {
+        if ($settings['transport'] !== null && !$settings['transport'] instanceof TransportInterface) {
             throw new InvalidArgumentException('transport must implement Wolvy\\Http\\TransportInterface.');
         }
-        if ($options['sleep'] !== null && !is_callable($options['sleep'])) {
+        if ($settings['sleep'] !== null && !is_callable($settings['sleep'])) {
             throw new InvalidArgumentException('sleep must be callable.');
         }
 
-        $this->apiKey = $apiKey;
-        $this->options = $options;
-        $this->transport = $options['transport'] !== null ? $options['transport'] : new CurlTransport();
-        $this->sleep = $options['sleep'] !== null ? $options['sleep'] : static function (float $seconds): void {
+        $this->secretsId = ++self::$lastSecretsId;
+        self::$secrets[$this->secretsId] = [
+            'api_key'            => $key,
+            'viewer_sign_secret' => $settings['viewer_sign_secret'],
+            'webhook_secret'     => $settings['webhook_secret'],
+        ];
+        unset($settings['viewer_sign_secret'], $settings['webhook_secret']);
+        $this->options = $settings;
+        $this->transport = $settings['transport'] !== null ? $settings['transport'] : new CurlTransport();
+        $this->sleep = $settings['sleep'] !== null ? $settings['sleep'] : static function (float $seconds): void {
             if ($seconds > 0) {
                 usleep((int) round($seconds * 1000000));
             }
@@ -225,7 +270,10 @@ class Client
     }
 
     /**
-     * var_dump(), print_r() and Laravel's dd() show the configuration without the key or secrets.
+     * What var_dump() and print_r() show: the configuration, with the key cut to its prefix and
+     * the secrets as "[redacted]". Dumpers that read the properties instead (var_export(), an
+     * (array) cast, Symfony VarDumper behind Laravel's dd() and dump()) find no key or secret
+     * either: those are never stored in the client's properties.
      *
      * @return array<string,mixed>
      */
@@ -233,16 +281,54 @@ class Client
     {
         $options = $this->options;
         foreach (['viewer_sign_secret', 'webhook_secret'] as $name) {
-            if ($options[$name] !== null) {
-                $options[$name] = '[redacted]';
-            }
+            $options[$name] = $this->secret($name) !== null ? '[redacted]' : null;
         }
         $options['transport'] = get_class($this->transport);
         $options['sleep'] = $options['sleep'] !== null ? 'callable' : null;
+        $apiKey = $this->secret('api_key');
         return [
-            'apiKey'  => $this->apiKey !== null ? substr($this->apiKey, 0, 12) . '…[redacted]' : null,
+            'apiKey'  => $apiKey !== null ? substr($apiKey, 0, 12) . '…[redacted]' : null,
             'options' => $options,
         ];
+    }
+
+    /** A copy keeps the key and secrets; its services are its own. */
+    public function __clone()
+    {
+        $source = $this->secretsId;
+        $this->secretsId = ++self::$lastSecretsId;
+        self::$secrets[$this->secretsId] = $source !== null && isset(self::$secrets[$source])
+            ? self::$secrets[$source]
+            : ['api_key' => null, 'viewer_sign_secret' => null, 'webhook_secret' => null];
+        $this->services = [];
+    }
+
+    public function __destruct()
+    {
+        if ($this->secretsId !== null) {
+            unset(self::$secrets[$this->secretsId]);
+        }
+    }
+
+    /**
+     * A client is not serialisable: a serialised copy (a queued job holding it, a cache entry)
+     * would carry the key and secrets in clear, or arrive without them.
+     *
+     * @return array<string,mixed>
+     * @throws \LogicException always
+     */
+    public function __serialize(): array
+    {
+        throw new \LogicException(self::NOT_SERIALISABLE);
+    }
+
+    /**
+     * @param array<string,mixed> $data
+     * @throws \LogicException always
+     */
+    public function __unserialize(array $data): void
+    {
+        throw new \LogicException(self::NOT_SERIALISABLE);
     }
 
     /**
@@ -269,11 +355,13 @@ class Client
      * @param string|int $viewerId
      * @param int        $ttlSeconds 60 to 86400 (ViewerToken::DEFAULT_TTL is the API's 6 hours)
      * @param string     $video      the Wolvy video id the token plays
+     * @param bool|int|null $allowDownload offline downloads in your own app: true for the account's
+     *                      number of days, 1 to 30 for fewer, null or false for none
      * @throws InvalidArgumentException when no secret is configured
      */
-    public function signViewerToken($viewerId, int $ttlSeconds, string $video): string
+    public function signViewerToken($viewerId, int $ttlSeconds, string $video, $allowDownload = null): string
     {
-        return ViewerToken::sign($viewerId, $ttlSeconds, $this->requireOption('viewer_sign_secret'), $video);
+        return ViewerToken::sign($viewerId, $ttlSeconds, $this->requireOption('viewer_sign_secret'), $video, null, $allowDownload);
     }
 
     /**
@@ -362,7 +450,7 @@ class Client
     public function rootUrl(): string
     {
         $base = (string) $this->options['base_url'];
-        return preg_match('#/v1$#', $base) === 1 ? substr($base, 0, -3) : $base;
+        return preg_match('#/v1$#D', $base) === 1 ? substr($base, 0, -3) : $base;
     }
 
     /** @internal */
@@ -397,7 +485,8 @@ class Client
         $authenticated = !isset($flags['authenticated']) || $flags['authenticated'] === true;
         $autoKey = !isset($flags['auto_idempotency_key']) || $flags['auto_idempotency_key'] === true;
         $repeatable = isset($flags['repeatable']) && $flags['repeatable'] === true;
-        if ($authenticated && $this->apiKey === null) {
+        $apiKey = $this->secret('api_key');
+        if ($authenticated && $apiKey === null) {
             throw new InvalidArgumentException('No API key configured: pass one to new Wolvy\\Client($apiKey).');
         }
 
@@ -411,7 +500,7 @@ class Client
             'User-Agent' => self::userAgent(),
         ];
         if ($authenticated) {
-            $headers['Authorization'] = 'Bearer ' . $this->apiKey;
+            $headers['Authorization'] = 'Bearer ' . $apiKey;
         }
 
         $payload = null;
@@ -435,8 +524,11 @@ class Client
             if ($given === true || ($given === null && $autoKey)) {
                 $idempotencyKey = self::newIdempotencyKey();
             } elseif ($given !== false && $given !== null) {
-                if (!is_string($given) || $given === '' || strlen($given) > 255) {
-                    throw new InvalidArgumentException('idempotency_key must be a string of 1 to 255 characters (or false for none).');
+                if (!self::isIdempotencyKey($given)) {
+                    throw new InvalidArgumentException(
+                        'idempotency_key must be 1 to 255 printable ASCII characters, not only spaces '
+                        . '(a UUID is ideal), true for a new one, or false for none.'
+                    );
                 }
                 $idempotencyKey = $given;
             }
@@ -450,7 +542,12 @@ class Client
                 throw new InvalidArgumentException('headers must be an array of name => value.');
             }
             foreach ($opts['headers'] as $name => $value) {
-                $headers[(string) $name] = (string) $value;
+                $name = (string) $name;
+                $value = (string) $value;
+                if ($name === '' || !self::isHeaderSafe($name) || !self::isHeaderSafe($value)) {
+                    throw new InvalidArgumentException('A header needs a name, and neither its name nor its value may contain line breaks or NUL characters.');
+                }
+                $headers[$name] = $value;
             }
         }
 
@@ -461,9 +558,24 @@ class Client
         ];
         $maxRetries = isset($opts['max_retries']) ? (int) $opts['max_retries'] : (int) $this->options['max_retries'];
 
+        // The Idempotency-Key that actually goes out (a `headers` option may have replaced ours),
+        // when the API can use it.
+        $sentKey = null;
+        foreach ($headers as $name => $value) {
+            if (strtolower((string) $name) === 'idempotency-key') {
+                $sentKey = self::isIdempotencyKey($value) ? $value : null;
+            }
+        }
         // A request that may have reached the API runs again on retry only when that is harmless:
-        // reads, PUT/PATCH/DELETE, POSTs protected by their Idempotency-Key, and repeatable POSTs.
-        $replaySafe = $method !== 'POST' || $idempotencyKey !== null || $repeatable;
+        // GET, PUT and PATCH, POSTs protected by their Idempotency-Key, and repeatable POSTs.
+        // Never a DELETE: the API deletes chapters and moments by position and renumbers the
+        // rest, so a repeated DELETE would remove the next one, and any other repeated DELETE
+        // answers 404 for what the first one deleted. Never a PATCH to a chapter or moment either:
+        // it too names the item by position, and a new start time or timestamp re-sorts the list,
+        // so a repeat could change another item. A 429 (refused before anything ran) and a
+        // connection that provably never carried the request are retried for every method.
+        $byPosition = $method === 'PATCH' && preg_match(self::BY_POSITION, (string) parse_url($url, PHP_URL_PATH)) === 1;
+        $replaySafe = $method !== 'DELETE' && !$byPosition && ($method !== 'POST' || $sentKey !== null || $repeatable);
 
         $attempt = 0;
         while (true) {
@@ -471,7 +583,7 @@ class Client
             try {
                 $response = $this->transport->request($method, $url, $headers, $payload, $transportOptions);
             } catch (ConnectionException $e) {
-                if ($replaySafe && $attempt <= $maxRetries) {
+                if (($replaySafe || $e->wasNotSent()) && $attempt <= $maxRetries) {
                     $this->pause($this->backoff($attempt));
                     continue;
                 }
@@ -479,12 +591,15 @@ class Client
             }
 
             $response = $response->withAttempts($attempt);
-            if ($response->getStatus() < 400) {
+            // Only a 2xx is a success. Redirects are not followed (the key and the body go to
+            // base_url only), so a 3xx is an error, as is anything else outside 200-299.
+            $status = $response->getStatus();
+            if ($status >= 200 && $status < 300) {
                 $this->lastResponse = $response;
                 return $response;
             }
 
-            $delay = $attempt <= $maxRetries ? $this->retryDelay($response, $attempt, $replaySafe, $idempotencyKey !== null) : null;
+            $delay = $attempt <= $maxRetries ? $this->retryDelay($response, $attempt, $replaySafe, $sentKey !== null) : null;
             if ($delay === null) {
                 throw ApiException::fromResponse($response);
             }
@@ -610,10 +725,42 @@ class Client
         return http_build_query($clean, '', '&', PHP_QUERY_RFC3986);
     }
 
+    /**
+     * True for a usable Idempotency-Key: 1 to 255 printable ASCII characters, not only spaces
+     * (HTTP drops the spaces at either end, and the API reads an empty key as none).
+     *
+     * @param mixed $value
+     * @internal
+     */
+    public static function isIdempotencyKey($value): bool
+    {
+        return is_string($value) && preg_match('/^[\x20-\x7e]{1,255}$/D', $value) === 1 && trim($value, ' ') !== '';
+    }
+
+    /**
+     * True when a header name or value has no CR, LF or NUL, so it cannot end the header early
+     * and add another.
+     *
+     * @internal
+     */
+    public static function isHeaderSafe(string $value): bool
+    {
+        return strpbrk($value, "\r\n\0") === false;
+    }
+
+    /** The API key or a secret option of this client, or null. */
+    private function secret(string $name): ?string
+    {
+        if ($this->secretsId === null || !isset(self::$secrets[$this->secretsId][$name])) {
+            return null;
+        }
+        return self::$secrets[$this->secretsId][$name];
+    }
+
     /** @return string */
     private function requireOption(string $name)
     {
-        $value = $this->options[$name];
+        $value = $name === 'viewer_sign_secret' || $name === 'webhook_secret' ? $this->secret($name) : $this->options[$name];
         if (!is_string($value) || $value === '') {
             throw new InvalidArgumentException("The client option '{$name}' is not set.");
         }

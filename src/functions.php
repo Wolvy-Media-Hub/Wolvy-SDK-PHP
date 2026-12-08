@@ -15,11 +15,19 @@ if (!function_exists('Wolvy\\signViewerToken')) {
     /**
      * A signed viewer token for one video, byte-identical to the API's. See ViewerToken::sign().
      *
-     * @param string|int $viewerId
+     * @param string|int    $viewerId
+     * @param bool|int|null $allowDownload true, 1 to 30 days, or null/false for none
      */
-    function signViewerToken($viewerId, int $ttlSeconds, string $secret, string $video, ?int $now = null): string
-    {
-        return ViewerToken::sign($viewerId, $ttlSeconds, $secret, $video, $now);
+    function signViewerToken(
+        $viewerId,
+        int $ttlSeconds,
+        #[\SensitiveParameter]
+        string $secret,
+        string $video,
+        ?int $now = null,
+        $allowDownload = null
+    ): string {
+        return ViewerToken::sign($viewerId, $ttlSeconds, Sensitive::take($secret), $video, $now, $allowDownload);
     }
 }
 
@@ -32,11 +40,12 @@ if (!function_exists('Wolvy\\verifyWebhook')) {
     function verifyWebhook(
         string $rawBody,
         ?string $signatureHeader,
+        #[\SensitiveParameter]
         string $secret,
         int $tolerance = Webhook::DEFAULT_TOLERANCE,
         ?int $now = null
     ): WebhookEvent {
-        return Webhook::verify($rawBody, $signatureHeader, $secret, $tolerance, $now);
+        return Webhook::verify($rawBody, $signatureHeader, Sensitive::take($secret), $tolerance, $now);
     }
 }
 

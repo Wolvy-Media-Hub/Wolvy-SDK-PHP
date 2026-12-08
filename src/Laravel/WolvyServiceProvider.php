@@ -4,6 +4,7 @@ namespace Wolvy\Laravel;
 
 use Illuminate\Support\ServiceProvider;
 use Wolvy\Client;
+use Wolvy\Sensitive;
 
 /**
  * Registers a shared Wolvy\Client configured from config/wolvy.php (environment variables
@@ -37,8 +38,11 @@ class WolvyServiceProvider extends ServiceProvider
      *
      * @param array<string,mixed> $config
      */
-    public static function makeClient(array $config): Client
-    {
+    public static function makeClient(
+        #[\SensitiveParameter]
+        array $config
+    ): Client {
+        $settings = Sensitive::take($config); // out of stack traces on PHP < 8.2 too
         $options = [];
         $casts = [
             'base_url'           => 'string',
@@ -52,10 +56,10 @@ class WolvyServiceProvider extends ServiceProvider
             'max_retry_delay'    => 'float',
         ];
         foreach ($casts as $key => $type) {
-            if (!isset($config[$key]) || $config[$key] === '') {
+            if (!isset($settings[$key]) || $settings[$key] === '') {
                 continue;
             }
-            $value = $config[$key];
+            $value = $settings[$key];
             if ($type === 'int') {
                 $value = (int) $value;
             } elseif ($type === 'float') {
@@ -66,7 +70,7 @@ class WolvyServiceProvider extends ServiceProvider
             $options[$key] = $value;
         }
 
-        $apiKey = isset($config['api_key']) && $config['api_key'] !== '' ? (string) $config['api_key'] : null;
+        $apiKey = isset($settings['api_key']) && $settings['api_key'] !== '' ? (string) $settings['api_key'] : null;
 
         return new Client($apiKey, $options);
     }

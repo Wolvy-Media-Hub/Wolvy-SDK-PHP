@@ -9,7 +9,8 @@ ships a Laravel service provider.
 - One method per API endpoint, typed results, cursor pagination helpers.
 - Every `POST` that creates something carries an `Idempotency-Key`; network errors, 5xx, `429`
   and `409 request_in_progress` are retried a bounded number of times with the same key.
-  Minting a playback token sends no key (it is safe to repeat) and is retried all the same.
+  Minting a playback token sends no key (it is safe to repeat) and is retried all the same. A
+  `DELETE` is retried only when it certainly did not run.
 - Errors are exceptions that carry the API's stable `code`, `type`, `param`, `request_id`, the HTTP
   status and the rate-limit numbers.
 - Apache License 2.0.
@@ -20,6 +21,7 @@ ships a Laravel service provider.
 - [Quick start](#quick-start)
 - [Configuration](#configuration)
 - [Sign viewer tokens](#sign-viewer-tokens)
+- [Offline downloads](#offline-downloads)
 - [Verify webhooks](#verify-webhooks)
 - [Embed URLs](#embed-urls)
 - [Resources and methods](#resources-and-methods)
@@ -84,10 +86,10 @@ $wolvy = new Wolvy\Client(getenv('WOLVY_API_KEY'), [
 
 | Option | Default | |
 |---|---|---|
-| `base_url` | `https://api.wolvy.net/v1` | The API. `GET /health` is called on the same host without `/v1`. |
+| `base_url` | `https://api.wolvy.net/v1` | The API. `GET /health` is called on the same host without `/v1`. Must be `https://` (`http://` only for `localhost`, `127.0.0.1` and `[::1]`). |
 | `timeout` | `80` | Seconds for a whole request. |
 | `connect_timeout` | `10` | Seconds to connect. |
-| `max_retries` | `2` | Retries after a network error, a 5xx, a `429` or a `409 request_in_progress`. `0` turns them off. |
+| `max_retries` | `2` | Retries after a network error, a 5xx, a `429` or a `409 request_in_progress` (a `DELETE`, or a `PATCH` to a chapter or moment, only after a `429`: see [Retries](#retries-idempotency-and-rate-limits)). `0` turns them off. |
 | `max_retry_delay` | `60` | The longest wait honoured, in seconds. A `429` that asks for longer (the daily limit) is thrown at once. |
 | `viewer_sign_secret` | none | The account's viewer signing secret (Settings → Watermark → Signing secret). |
 | `webhook_secret` | none | The `whsec_…` secret of your webhook endpoint. |
@@ -100,6 +102,14 @@ $wolvy = new Wolvy\Client(getenv('WOLVY_API_KEY'), [
 The API key is optional: without one, the helpers work and API calls throw
 `Wolvy\Exception\InvalidArgumentException`. Every request sends
 `User-Agent: wolvy-php/<version> PHP/<version>`.
+
+The key and the two secrets are not kept in the client's properties, so `var_dump()`,
+`print_r()`, `var_export()` and Laravel's `dd()` and `dump()` never show them. They stay out of
+exception stack traces too, on every PHP version: from 8.2 `#[\SensitiveParameter]` hides them,
+and before that each function that takes one replaces it with `[redacted]` in its own arguments
+as it starts, so `zend.exception_ignore_args = Off` does not reveal it. A client cannot be
+serialised: a queued job should build its own (in Laravel, resolve `Wolvy\Client` from the
+container inside `handle()`).
 
 ## Sign viewer tokens
 
@@ -135,6 +145,41 @@ $vt = $wolvy->signViewerToken((string) $user->id, 3600, $videoId);
 - `Wolvy\ViewerToken::verify($vt, $secret, $videoId)` checks a token the way Wolvy's player backend does,
   and `$wolvy->viewerSignSecretIsCurrent($videoId)` tells you, with one API call, whether your
   stored secret is still the account's (run it after a rotation).
+
+## Offline downloads
+
+A viewer token can also let the viewer download the video and watch it offline.
+
+- Downloads work only in your own apps built on the Wolvy mobile SDKs 1.0.0 or later. Never in a
+  browser.
+- Turn it on in the dashboard under **Settings → Offline**. That needs a Multi-DRM plan, and app
+  protection set up for at least one of your allowed apps.
+- Each token must allow the download. `true` gives the account's number of days. A number from 1
+  to 30 gives fewer days. The token can lower the account's days but never raise them: Wolvy uses
+  the smaller. Without it, or with `false`, the token only streams. Any other value throws
+  `Wolvy\Exception\InvalidArgumentException`.
+- Revoking takes effect when the phone next goes online. A phone that stays offline plays until
+  its licence ends.
+- `revokeDownloads()` trims the viewer id as signing does. A viewer id containing `/` can be
+  signed, but its downloads cannot be revoked through the API (the id travels in the URL path),
+  so `revokeDownloads()` refuses it: give tokens that allow downloads viewer ids without `/`.
+
+```php
+// Signed locally: the account's days (true), or fewer (1 to 30).
+$vt = $wolvy->signViewerToken((string) $user->id, 3600, $videoId, true);
+$vt = Wolvy::signViewerToken((string) $user->id, 3600, $secret, $videoId, null, 7);  // 7 days; null = now
+$vt = Wolvy::signViewerToken((string) $user->id, 3600, $secret, $videoId, allowDownload: 7); // PHP 8
+
+// Or minted by the API: $token->allow_download is false, true or the days.
+$token = $wolvy->playback->createToken($videoId, ['viewer_id' => 'user-8813', 'allow_download' => 7]);
+
+// Take back every download of a viewer (scope playback:sign).
+$result = $wolvy->viewers->revokeDownloads('user-8813');
+echo $result->revoked;                                    // how many were active
+```
+
+`$wolvy->account->retrievePlayerSettings()->offline` shows the account's rules: `enabled`, `days`,
+`devices` and `allow_software_drm`. Refused downloads appear as `download_refused` security events.
 
 ## Verify webhooks
 
@@ -246,6 +291,7 @@ Every method takes an optional last argument `$opts` ([per-call options](#per-ca
 | | `listForVideo($videoId, $params)` / `listAllForVideo(…)` | `GET /v1/videos/{id}/sessions` | `Model\ViewerSession` |
 | `viewers` | `list($params)` / `listAll($params)` | `GET /v1/viewers` | `Model\Viewer` |
 | | `retrieve($viewerId, $params)` | `GET /v1/viewers/{viewer_id}` | `Model\Viewer` |
+| | `revokeDownloads($viewerId)` | `DELETE /v1/viewers/{viewer_id}/downloads` | `Model\DownloadsRevoked` |
 | | `listSharing($params)` / `listSharingAll($params)` | `GET /v1/analytics/sharing` | `Model\ViewerSharing` |
 | `securityEvents` | `list($params)` / `listAll($params)` | `GET /v1/security-events` | `Model\SecurityEvent` |
 | `webhookEndpoints` | `list()` | `GET /v1/webhook-endpoints` | `Collection` of `Model\WebhookEndpoint` |
@@ -264,8 +310,9 @@ Query values may be `DateTimeInterface` objects: `from` and `to` are sent as `YY
 converting it, so the SDK converts first). `null` values are left out of queries and kept in
 bodies (`['folder_id' => null]` moves a video to the root).
 
-A viewer id containing `/` cannot be read by path; `viewers->retrieve()` refuses it and points to
-`viewers->list(['viewer_id' => …])`.
+A viewer id containing `/` cannot travel in a path; `viewers->retrieve()` refuses it and points to
+`viewers->list(['viewer_id' => …])`, and `viewers->revokeDownloads()` refuses it too (such an
+id's downloads cannot be revoked through the API).
 
 ## Results and pagination
 
@@ -314,8 +361,8 @@ Every exception implements `Wolvy\Exception\WolvyException`.
 | `UnprocessableEntityException` | 422: `no_active_plan`, `insufficient_storage`, `account_settings_missing`, `too_many_tags`, the source-URL codes, `invalid_caption_file` |
 | `RateLimitException` | 429 `rate_limit_exceeded`, after the retries |
 | `ServerException` | 500 `internal_error`, 503 `service_unavailable`, a proxy's 502/504, after the retries |
-| `ApiException` | the base of all of the above; any other status |
-| `ConnectionException` | no HTTP answer (DNS, TCP, TLS, timeout) after the retries; `isTimeout()` |
+| `ApiException` | the base of all of the above; any other status outside 200-299, a redirect included (redirects are not followed) |
+| `ConnectionException` | no HTTP answer (DNS, TCP, TLS, timeout) after the retries; `isTimeout()`, `wasNotSent()` |
 | `SignatureVerificationException` | a webhook that does not verify |
 | `InvalidArgumentException` | a bad value caught before anything was sent |
 
@@ -347,11 +394,22 @@ try {
   worst a second token is minted and the first is never used. Pass `['idempotency_key' => …]`
   (or `true` for a generated one) only if you want a replayable mint.
 - **Retried**, up to `max_retries` times: network errors and 5xx for `GET`, `PUT`, `PATCH`,
-  `DELETE`, keyed `POST`s and token minting (backoff about 0.5 s, 1 s, 2 s… with jitter); `429`
+  keyed `POST`s and token minting (backoff about 0.5 s, 1 s, 2 s… with jitter); `429`
   always (it is refused before any work), after `Retry-After` (or until `X-RateLimit-Reset`);
-  `409 request_in_progress` (the first request with that key is still running).
-- **Not retried**: other 4xx, a `429` asking for more than `max_retry_delay`, and a `POST` sent
-  with `'idempotency_key' => false` after a network error or a 5xx.
+  `409 request_in_progress` (the first request with that key is still running); and, for every
+  method, a connection error that came before the request was sent (the host name did not
+  resolve, or no connection could be opened: `ConnectionException::wasNotSent()`).
+- **`DELETE` is retried only after a `429`** or such a connection error. After a timeout, a
+  dropped connection or a 5xx, the `DELETE` may already have run: chapters and moments are
+  deleted by position and the rest renumbered, so a repeat would delete the next one, and any
+  other repeated `DELETE` would answer `404` for what the first one deleted. Check the state
+  before you send it again yourself.
+- **A `PATCH` to a chapter or moment** (`chapters->update()`, `moments->update()`) follows the
+  same rule: it names the item by position, and a new start time or timestamp re-sorts the
+  list, so a repeat could change another item. Other `PATCH` requests are retried as before.
+- **Not retried**: other 4xx, a `429` asking for more than `max_retry_delay`, a `POST` sent
+  with `'idempotency_key' => false` after a network error or a 5xx, and any 3xx (redirects are
+  not followed, so the key and the body never go to another address).
 - After a `ConnectionException` on a `POST`, retrying it yourself with the same key is safe: pass
   `['idempotency_key' => $key]`. A failed request gives its key back, so a corrected retry with
   the same key runs.
@@ -362,7 +420,7 @@ try {
 
 ```php
 $wolvy->videos->create($params, [
-    'idempotency_key' => 'import-2026-11-19-lesson-7', // false for none, true for a generated one
+    'idempotency_key' => 'import-2026-11-19-lesson-7', // 1-255 printable ASCII; false for none, true for a generated one
     'timeout'         => 120,
     'max_retries'     => 0,
     'headers'         => ['X-Debug' => '1'],
@@ -425,12 +483,9 @@ php tests/run.php                # unit tests: no network, no API, PHP 7.4 to 8.
 ```
 
 No PHPUnit: the runner has no dependencies, so the same suite runs on every PHP version. CI runs
-it on PHP 7.4 to 8.4. When the Wolvy platform repositories are checked out beside this one, the
-unit tests also compare with them: the player backend's own token verifier
-(`Wolvy-Backend/viewer_token.php`), the API's own token minting
-(`Wolvy-APIs/app/src/Wire/ViewerToken.php`), and the endpoint lists of the API reference
-(`Wolvy-Docs-UI/src/data/api.js`) and of the API's routes; otherwise those checks use pinned copies
-or are skipped.
+it on PHP 7.4 to 8.4. Where the Wolvy server code is available, the unit tests also compare with
+it: the server's own token code (verifying and minting) and the endpoint lists of the API
+reference and of the API's routes; otherwise those checks use pinned copies or are skipped.
 
 The integration suite runs against a local copy of the Developer API and its database:
 

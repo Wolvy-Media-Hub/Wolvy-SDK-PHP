@@ -8,13 +8,17 @@ use Wolvy\Exception\InvalidArgumentException;
  * Signed viewer tokens (`vt`), made locally with the account's viewer signing secret
  * (dashboard: Settings → Watermark → Signing secret; never send it to a browser or an app).
  *
- *     payload = base64url( json_encode({"vid": <viewer id>, "exp": <unix seconds>, "video": <video id>}) )
+ *     payload = base64url( json_encode({"vid": <viewer id>, "exp": <unix seconds>, "video": <video id>[, "dl": true or <days>]}) )
  *     sig     = base64url( HMAC-SHA256(secret, payload) )      // over the ENCODED payload
  *     vt      = payload . "." . sig
  *
  * Every token names the one video it plays: Wolvy refuses a token without a "video" claim
  * (since 2026-11-22), so a token copied out of one page cannot open the account's other videos.
  * Sign one token per video.
+ *
+ * The optional "dl" claim lets the viewer download the video in your own app (offline downloads,
+ * Wolvy mobile SDKs only): true for the account's number of days, or 1 to 30 for fewer. Wolvy
+ * uses the smaller of the token's days and the account's. Without it, the token only streams.
  *
  * sign() is byte-identical to `POST /v1/videos/{id}/playback-tokens` for the same viewer id,
  * video, lifetime and second: the same input checks (the id is trimmed, then 1 to 64 bytes; 60 to
@@ -39,6 +43,9 @@ final class ViewerToken
     /** Longest viewer id, in bytes. */
     const MAX_VIEWER_ID_BYTES = 64;
 
+    /** Most days a token can allow a download for (the account's own days still apply). */
+    const MAX_DOWNLOAD_DAYS = 30;
+
     /**
      * Signs a token for one viewer and one video.
      *
@@ -47,26 +54,49 @@ final class ViewerToken
      * @param string     $secret     the account's viewer signing secret, as shown (do not hex-decode)
      * @param string     $video      the Wolvy video id the token plays (required)
      * @param int|null   $now        Unix time to sign at (tests); default time()
+     * @param bool|int|null $allowDownload offline downloads in your own app: true for the account's
+     *                      number of days, 1 to 30 for fewer, null or false for none (the default).
+     *                      The downloads of a viewer id containing "/" cannot be revoked through
+     *                      the API ($client->viewers->revokeDownloads() needs the id in the path).
      *
      * @throws InvalidArgumentException
      */
-    public static function sign($viewerId, int $ttlSeconds, string $secret, string $video, ?int $now = null): string
-    {
-        return self::create($viewerId, $ttlSeconds, $secret, $video, $now)['vt'];
+    public static function sign(
+        $viewerId,
+        int $ttlSeconds,
+        #[\SensitiveParameter]
+        string $secret,
+        string $video,
+        ?int $now = null,
+        $allowDownload = null
+    ): string {
+        $secretValue = Sensitive::take($secret); // out of stack traces on PHP < 8.2 too
+        return self::create($viewerId, $ttlSeconds, $secretValue, $video, $now, $allowDownload)['vt'];
     }
 
     /**
      * Like sign(), with the expiry as well.
      *
-     * @param string|int $viewerId
-     * @return array{vt: string, expires_at: int, viewer_id: string, video: string}
+     * @param string|int    $viewerId
+     * @param bool|int|null $allowDownload as sign()
+     * @return array{vt: string, expires_at: int, viewer_id: string, video: string, allow_download: bool|int}
+     *         allow_download is false, true or the number of days, as in the API's answer
      *
      * @throws InvalidArgumentException
      */
-    public static function create($viewerId, int $ttlSeconds, string $secret, string $video, ?int $now = null): array
-    {
+    public static function create(
+        $viewerId,
+        int $ttlSeconds,
+        #[\SensitiveParameter]
+        string $secret,
+        string $video,
+        ?int $now = null,
+        $allowDownload = null
+    ): array {
+        $secretValue = Sensitive::take($secret); // out of stack traces on PHP < 8.2 too
         $vid = self::normaliseViewerId($viewerId);
         self::checkVideoId($video);
+        $dl = self::downloadClaim($allowDownload);
 
         if ($ttlSeconds < self::MIN_TTL || $ttlSeconds > self::MAX_TTL) {
             throw new InvalidArgumentException(sprintf(
@@ -76,21 +106,31 @@ final class ViewerToken
                 $ttlSeconds
             ));
         }
-        if ($secret === '') {
+        if ($secretValue === '') {
             throw new InvalidArgumentException('The viewer signing secret is empty.');
         }
 
         $exp = ($now !== null ? $now : time()) + $ttlSeconds;
         // Default flags on purpose: the API signs json_encode(['vid' => …, 'exp' => …, 'video' => …])
-        // without any, in this order.
-        $json = json_encode(['vid' => $vid, 'exp' => $exp, 'video' => $video]);
+        // without any, in this order, with 'dl' => true or <days> last when downloads are allowed.
+        $claims = ['vid' => $vid, 'exp' => $exp, 'video' => $video];
+        if ($dl !== null) {
+            $claims['dl'] = $dl;
+        }
+        $json = json_encode($claims);
         if (!is_string($json)) {
             throw new InvalidArgumentException('The viewer id could not be encoded as JSON.');
         }
         $payload = self::base64url($json);
-        $sig = self::base64url(hash_hmac('sha256', $payload, $secret, true));
+        $sig = self::base64url(hash_hmac('sha256', $payload, $secretValue, true));
 
-        return ['vt' => $payload . '.' . $sig, 'expires_at' => $exp, 'viewer_id' => $vid, 'video' => $video];
+        return [
+            'vt'             => $payload . '.' . $sig,
+            'expires_at'     => $exp,
+            'viewer_id'      => $vid,
+            'video'          => $video,
+            'allow_download' => $dl !== null ? $dl : false,
+        ];
     }
 
     /**
@@ -99,9 +139,15 @@ final class ViewerToken
      * token is not valid for that video. Useful in tests, and to check that a stored secret is
      * still the account's.
      */
-    public static function verify(?string $vt, ?string $secret, string $videoId, ?int $now = null): ?string
-    {
-        if ($vt === null || $vt === '' || $secret === null || $secret === '' || $videoId === '') {
+    public static function verify(
+        ?string $vt,
+        #[\SensitiveParameter]
+        ?string $secret,
+        string $videoId,
+        ?int $now = null
+    ): ?string {
+        $secretValue = Sensitive::take($secret); // out of stack traces on PHP < 8.2 too
+        if ($vt === null || $vt === '' || $secretValue === null || $secretValue === '' || $videoId === '') {
             return null;
         }
         $parts = explode('.', $vt);
@@ -110,7 +156,7 @@ final class ViewerToken
         }
         [$payloadB64, $sigB64] = $parts;
 
-        $expected = hash_hmac('sha256', $payloadB64, $secret, true);
+        $expected = hash_hmac('sha256', $payloadB64, $secretValue, true);
         $provided = base64_decode(strtr($sigB64, '-_', '+/'), true);
         if ($provided === false || !hash_equals($expected, $provided)) {
             return null;
@@ -145,8 +191,9 @@ final class ViewerToken
     }
 
     /**
-     * Reads a token's payload WITHOUT checking its signature: `['vid' => …, 'exp' => …, 'video' => …]`, or null
-     * when it is not a token. Never trust it for access decisions; use verify().
+     * Reads a token's payload WITHOUT checking its signature: `['vid' => …, 'exp' => …, 'video' => …]`
+     * (and `'dl' => …` when it allows a download), or null when it is not a token. Never trust it for
+     * access decisions; use verify().
      *
      * @return array<string,mixed>|null
      */
@@ -193,6 +240,31 @@ final class ViewerToken
             throw new InvalidArgumentException('The viewer id is not valid UTF-8.');
         }
         return $vid;
+    }
+
+    /**
+     * The "dl" claim: true, or a whole number of days from 1 to 30; null (no claim) for null or
+     * false. Anything else throws, as the API's own minting does.
+     *
+     * @param mixed $allowDownload
+     * @return true|int|null
+     * @throws InvalidArgumentException
+     */
+    private static function downloadClaim($allowDownload)
+    {
+        if ($allowDownload === null || $allowDownload === false) {
+            return null;
+        }
+        if ($allowDownload === true) {
+            return true;
+        }
+        if (is_int($allowDownload) && $allowDownload >= 1 && $allowDownload <= self::MAX_DOWNLOAD_DAYS) {
+            return $allowDownload;
+        }
+        throw new InvalidArgumentException(sprintf(
+            'allowDownload must be true, false, or a whole number of days from 1 to %d.',
+            self::MAX_DOWNLOAD_DAYS
+        ));
     }
 
     /**

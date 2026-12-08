@@ -40,11 +40,12 @@ T::run('a token must be signed for the same video', function () use ($VIDEO, $VT
 });
 
 T::run('bad input', function () use ($VIDEO) {
-    foreach (['' => 'empty', 'a/b' => 'a slash', 'a b' => 'a space', str_repeat('a', 65) => '65 characters', '../x' => 'a path'] as $id => $label) {
+    foreach (['' => 'empty', 'a/b' => 'a slash', 'a b' => 'a space', str_repeat('a', 65) => '65 characters', '../x' => 'a path', "abc\n" => 'a trailing line break', "abc\r\n" => 'a trailing CR LF'] as $id => $label) {
         T::throws(function () use ($id) { Wolvy::embedUrl((string) $id, 42); }, InvalidArgumentException::class, "video id refused: {$label}");
     }
     T::ok(is_string(Wolvy::embedUrl(str_repeat('a', 64), 42)) && is_string(Wolvy::embedUrl('legacy_ID-1', 42)), 'any [A-Za-z0-9_-]{1,64} id is accepted');
     foreach ([0, -1, '0', '042', 'abc', '4.2', 4.2, null] as $account) {
         T::throws(function () use ($VIDEO, $account) { Embed::url($VIDEO, $account); }, InvalidArgumentException::class, 'account id refused: ' . var_export($account, true));
     }
+    T::throws(function () use ($VIDEO) { Embed::url($VIDEO, "42\n"); }, InvalidArgumentException::class, 'account id refused: a trailing line break');
 });
