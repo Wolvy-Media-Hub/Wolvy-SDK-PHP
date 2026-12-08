@@ -31,8 +31,9 @@ final class CurlTransport implements TransportInterface
         ?string $body,
         array $options
     ): ApiResponse {
-        // The Authorization header out of the parameter, so no exception thrown below carries it
-        // in its trace, on any PHP version.
+        // The Authorization header out of the parameter, so no exception thrown below carries it in
+        // its trace, on any PHP version. PHP 7 also hands an error handler every local variable of
+        // the scope that raised a warning, so the calls that can warn run in methods of their own.
         $headerValues = Sensitive::take($headers);
         if ($this->handle === null) {
             $handle = curl_init();
@@ -44,17 +45,6 @@ final class CurlTransport implements TransportInterface
             curl_reset($this->handle);
         }
         $ch = $this->handle;
-
-        $headerLines = [];
-        foreach ($headerValues as $name => $value) {
-            // A CR, LF or NUL would end the header line early and start another one.
-            if (strpbrk($name . $value, "\r\n\0") !== false) {
-                throw new InvalidArgumentException('A header name or value contains a line break or a NUL character.');
-            }
-            $headerLines[] = $name . ': ' . $value;
-        }
-        // Never wait for a "100 Continue" the API does not send.
-        $headerLines[] = 'Expect:';
 
         $responseHeaders = [];
         $timeout = isset($options['timeout']) ? (float) $options['timeout'] : 80.0;
@@ -95,10 +85,8 @@ final class CurlTransport implements TransportInterface
         if (!empty($options['ca_bundle'])) {
             $curlOptions[CURLOPT_CAINFO] = (string) $options['ca_bundle'];
         }
-        curl_setopt_array($ch, $curlOptions);
-        // Set apart, so an error raised by curl_setopt_array() (a NUL byte in ca_bundle, say) never
-        // shows the Authorization header among its arguments.
-        curl_setopt($ch, CURLOPT_HTTPHEADER, $headerLines);
+        self::setOptions($ch, $curlOptions);
+        self::setHeaders($ch, $headerValues);
 
         $responseBody = curl_exec($ch);
         if ($responseBody === false) {
@@ -116,6 +104,41 @@ final class CurlTransport implements TransportInterface
         $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
 
         return new ApiResponse($status, $responseHeaders, (string) $responseBody);
+    }
+
+    /**
+     * curl_setopt_array() in a scope without the headers: it warns on a bad option (a NUL byte in
+     * ca_bundle, say), and on PHP 7 the warning carries the variables of the scope it came from.
+     *
+     * @param resource|\CurlHandle $ch
+     */
+    private static function setOptions($ch, array $curlOptions): void
+    {
+        curl_setopt_array($ch, $curlOptions);
+    }
+
+    /**
+     * Checks the headers and sets them on the handle (see request()).
+     *
+     * @param resource|\CurlHandle $ch
+     */
+    private static function setHeaders(
+        $ch,
+        #[\SensitiveParameter]
+        array $headers
+    ): void {
+        $values = Sensitive::take($headers);
+        $lines = [];
+        foreach ($values as $name => $value) {
+            // A CR, LF or NUL would end the header line early and start another one.
+            if (strpbrk($name . $value, "\r\n\0") !== false) {
+                throw new InvalidArgumentException('A header name or value contains a line break or a NUL character.');
+            }
+            $lines[] = $name . ': ' . $value;
+        }
+        // Never wait for a "100 Continue" the API does not send.
+        $lines[] = 'Expect:';
+        curl_setopt($ch, CURLOPT_HTTPHEADER, $lines);
     }
 
     /** Drops the handle; the next request opens a new connection. */
