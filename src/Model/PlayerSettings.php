@@ -22,6 +22,7 @@ use Wolvy\WolvyObject;
  * @property-read WolvyObject            $geo {mode: "off"|"allow"|"block", countries[], except_ips[]}: the country rule.
  * @property-read bool                   $viewer_link_lock A viewer token plays only on the network it was first opened on.
  * @property-read array<int,WolvyObject> $allowed_apps [{platform: "android"|"ios", id}]: apps that may play through the mobile SDKs.
+ * @property-read WolvyObject|null       $offline {enabled, days, devices, allow_software_drm}: offline downloads in your apps (Settings → Offline).
  */
 class PlayerSettings extends WolvyObject
 {

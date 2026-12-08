@@ -69,7 +69,7 @@ final class RateLimit
     public static function parseRetryAfter(string $value, ?int $now = null): ?int
     {
         $value = trim($value);
-        if (preg_match('/^\d+$/', $value)) {
+        if (preg_match('/^\d+$/D', $value)) {
             return (int) $value;
         }
         $time = strtotime($value);

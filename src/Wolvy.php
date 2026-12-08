@@ -22,10 +22,20 @@ final class Wolvy
      * @param string     $secret     the account's viewer signing secret
      * @param string     $video      the Wolvy video id the token plays (required)
      * @param int|null   $now        Unix time to sign at (tests)
+     * @param bool|int|null $allowDownload offline downloads in your own app: true for the account's
+     *                      number of days, 1 to 30 for fewer, null or false for none. On PHP 8,
+     *                      pass it by name: `allowDownload: true`.
      */
-    public static function signViewerToken($viewerId, int $ttlSeconds, string $secret, string $video, ?int $now = null): string
-    {
-        return ViewerToken::sign($viewerId, $ttlSeconds, $secret, $video, $now);
+    public static function signViewerToken(
+        $viewerId,
+        int $ttlSeconds,
+        #[\SensitiveParameter]
+        string $secret,
+        string $video,
+        ?int $now = null,
+        $allowDownload = null
+    ): string {
+        return ViewerToken::sign($viewerId, $ttlSeconds, Sensitive::take($secret), $video, $now, $allowDownload);
     }
 
     /**
@@ -36,11 +46,12 @@ final class Wolvy
     public static function verifyWebhook(
         string $rawBody,
         ?string $signatureHeader,
+        #[\SensitiveParameter]
         string $secret,
         int $tolerance = Webhook::DEFAULT_TOLERANCE,
         ?int $now = null
     ): WebhookEvent {
-        return Webhook::verify($rawBody, $signatureHeader, $secret, $tolerance, $now);
+        return Webhook::verify($rawBody, $signatureHeader, Sensitive::take($secret), $tolerance, $now);
     }
 
     /**

@@ -80,7 +80,7 @@ final class Embed
     private static function videoId(string $videoId): string
     {
         // The player accepts [A-Za-z0-9_-]{1,64}; anything else is a 400 page.
-        if (preg_match('/^[A-Za-z0-9_-]{1,64}$/', $videoId) !== 1) {
+        if (preg_match('/^[A-Za-z0-9_-]{1,64}$/D', $videoId) !== 1) {
             throw new InvalidArgumentException('The video id must be 1 to 64 characters of A-Z, a-z, 0-9, "_" or "-".');
         }
         return $videoId;
@@ -92,7 +92,7 @@ final class Embed
         if (is_int($accountId) && $accountId > 0) {
             return base64_encode((string) $accountId);
         }
-        if (is_string($accountId) && preg_match('/^[1-9]\d{0,18}$/', $accountId) === 1) {
+        if (is_string($accountId) && preg_match('/^[1-9]\d{0,18}$/D', $accountId) === 1) {
             return base64_encode($accountId);
         }
         throw new InvalidArgumentException('The account id must be a positive integer (the `id` of GET /v1/account).');

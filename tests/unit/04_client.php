@@ -195,6 +195,146 @@ T::run('5xx and 409', function () use ($VIDEO) {
     });
 });
 
+T::run('DELETE: retried only when it certainly did not run', function () {
+    $deletes = [
+        'chapters->delete()'         => function (Client $c) { $c->chapters->delete('a1b2c3d4e5f60718293a', 0); },
+        'moments->delete()'          => function (Client $c) { $c->moments->delete('a1b2c3d4e5f60718293a', 0); },
+        'videos->delete()'           => function (Client $c) { $c->videos->delete('a1b2c3d4e5f60718293a'); },
+        'folders->delete()'          => function (Client $c) { $c->folders->delete(9); },
+        'tags->remove()'             => function (Client $c) { $c->tags->remove('a1b2c3d4e5f60718293a', 'math'); },
+        'captions->delete()'         => function (Client $c) { $c->captions->delete('a1b2c3d4e5f60718293a', 'en'); },
+        'webhookEndpoints->delete()' => function (Client $c) { $c->webhookEndpoints->delete(3); },
+        'viewers->revokeDownloads()' => function (Client $c) { $c->viewers->revokeDownloads('user-8813'); },
+        'request(\'DELETE\', …)'     => function (Client $c) { $c->request('DELETE', '/videos/a1b2c3d4e5f60718293a/chapters/0'); },
+    ];
+    $mayHaveRun = [
+        '503'                        => function () { return FakeTransport::error(503, 'api_error', 'service_unavailable', 'down'); },
+        'a proxy\'s 502'             => function () { return new ApiResponse(502, [], '<html/>'); },
+        'a timeout'                  => function () { return FakeTransport::down('Operation timed out', 28); },
+        'a reset connection'         => function () { return FakeTransport::down('Connection reset by peer', 56); },
+        'a refusal not marked unsent' => function () { return FakeTransport::down('Connection refused', 7); },
+    ];
+    foreach ($deletes as $name => $call) {
+        foreach ($mayHaveRun as $what => $answer) {
+            $t = new FakeTransport($answer(), FakeTransport::json(204, null));
+            $c = fake_client($t, $sleeps, ['max_retries' => 3]);
+            try {
+                $call($c);
+                T::ok(false, "{$name} after {$what}: expected an exception");
+            } catch (WolvyException $e) {
+                T::ok(count($t->requests) === 1 && $sleeps === [], "{$name} is not sent again after {$what}", count($t->requests) . ' requests');
+            }
+        }
+        $revoked = ['object' => 'downloads_revoked', 'viewer_id' => 'user-8813', 'revoked' => 0];
+        $t = new FakeTransport(
+            FakeTransport::error(429, 'rate_limit_error', 'rate_limit_exceeded', 'slow', ['Retry-After' => '0']),
+            new ConnectionException('Could not resolve host: api.wolvy.net', 6, null, true),
+            FakeTransport::json($name === 'viewers->revokeDownloads()' ? 200 : 204, $name === 'viewers->revokeDownloads()' ? $revoked : null)
+        );
+        $call(fake_client($t, $sleeps, ['max_retries' => 3]));
+        T::same(array_column($t->requests, 'method'), ['DELETE', 'DELETE', 'DELETE'], "{$name} is retried after a 429 and after a connection error before sending");
+    }
+
+    $t = new FakeTransport(new ConnectionException('refused', 7, null, true), new ConnectionException('refused', 7, null, true));
+    T::throws(function () use ($t) { fake_client($t, $sleeps, ['max_retries' => 1])->chapters->delete('a', 0); }, ConnectionException::class, 'still bounded by max_retries', function ($e) use ($t) {
+        return count($t->requests) === 2 && $e->wasNotSent();
+    });
+
+    $t = new FakeTransport(new ConnectionException('refused', 7, null, true), FakeTransport::json(201, ['object' => 'folder', 'id' => 9]));
+    T::same(fake_client($t)->folders->create(['name' => 'x'], ['idempotency_key' => false])->id, 9, 'a POST without a key is retried after a connection error before sending');
+
+    foreach (['PATCH' => function (Client $c) { $c->folders->update(9, ['name' => 'b']); }, 'PUT' => function (Client $c) { $c->tags->replace('a', ['tags' => []]); }, 'GET' => function (Client $c) { $c->videos->retrieve('a'); }] as $method => $call) {
+        $t = new FakeTransport(FakeTransport::error(503, 'api_error', 'service_unavailable', 'down'), FakeTransport::down('Operation timed out', 28), FakeTransport::json(200, ['object' => 'folder', 'id' => 9]));
+        $call(fake_client($t));
+        T::same(count($t->requests), 3, "{$method} is still retried after a 5xx and a timeout");
+    }
+    T::same((new ConnectionException('x'))->wasNotSent(), false, 'a ConnectionException is "maybe sent" unless its transport says otherwise');
+});
+
+T::run('a PATCH to a chapter or moment (addressed by position): the DELETE rule', function () {
+    $list = ['object' => 'list', 'data' => []];
+    $patches = [
+        'chapters->update()'         => function (Client $c) { $c->chapters->update('a1b2c3d4e5f60718293a', 1, ['title' => 'Intro']); },
+        'moments->update()'          => function (Client $c) { $c->moments->update('a1b2c3d4e5f60718293a', 0, ['timestamp' => 42]); },
+        'request(\'PATCH\', chapter)' => function (Client $c) { $c->request('patch', '/videos/a1b2c3d4e5f60718293a/chapters/2', ['title' => 'x']); },
+    ];
+    $mayHaveRun = [
+        '503'                => function () { return FakeTransport::error(503, 'api_error', 'service_unavailable', 'down'); },
+        'a proxy\'s 502'     => function () { return new ApiResponse(502, [], '<html/>'); },
+        'a timeout'          => function () { return FakeTransport::down('Operation timed out', 28); },
+        'a reset connection' => function () { return FakeTransport::down('Connection reset by peer', 56); },
+    ];
+    foreach ($patches as $name => $call) {
+        foreach ($mayHaveRun as $what => $answer) {
+            $t = new FakeTransport($answer(), FakeTransport::json(200, $list));
+            try {
+                $call(fake_client($t, $sleeps, ['max_retries' => 3]));
+                T::ok(false, "{$name} after {$what}: expected an exception");
+            } catch (WolvyException $e) {
+                T::ok(count($t->requests) === 1 && $sleeps === [], "{$name} is not sent again after {$what}", count($t->requests) . ' requests');
+            }
+        }
+        $t = new FakeTransport(
+            FakeTransport::error(429, 'rate_limit_error', 'rate_limit_exceeded', 'slow', ['Retry-After' => '0']),
+            new ConnectionException('Connection refused', 7, null, true),
+            FakeTransport::json(200, $list)
+        );
+        $call(fake_client($t, $sleeps, ['max_retries' => 3]));
+        T::same(array_column($t->requests, 'method'), ['PATCH', 'PATCH', 'PATCH'], "{$name} is retried after a 429 and after a connection error before sending");
+    }
+
+    foreach ([
+        'videos->update()'  => function (Client $c) { $c->videos->update('a1b2c3d4e5f60718293a', ['title' => 'b']); },
+        'chapters->list()'  => function (Client $c) { $c->chapters->list('a1b2c3d4e5f60718293a'); },
+        'moments->create()' => function (Client $c) { $c->moments->create('a1b2c3d4e5f60718293a', ['timestamp' => 1, 'label' => 'a']); },
+    ] as $name => $call) {
+        $t = new FakeTransport(FakeTransport::error(503, 'api_error', 'service_unavailable', 'down'), FakeTransport::json(200, $list));
+        $call(fake_client($t));
+        T::same(count($t->requests), 2, "{$name} keeps its rule: retried after a 503");
+    }
+});
+
+T::run('idempotency_key: 1 to 255 printable ASCII characters', function () {
+    foreach (['' => 'empty', ' ' => 'a space', '   ' => 'spaces', "\t" => 'a tab', 'clé-1' => 'non-ASCII', "a\x7fb" => 'DEL', str_repeat('k', 256) => '256 characters'] as $value => $label) {
+        $t = new FakeTransport(FakeTransport::json(201, ['object' => 'folder', 'id' => 1]));
+        T::throws(function () use ($t, $value) { fake_client($t)->folders->create(['name' => 'a'], ['idempotency_key' => $value]); }, InvalidArgumentException::class, "idempotency_key {$label} is refused before sending", function ($e) use ($t) {
+            return $t->requests === [] && strpos($e->getMessage(), '1 to 255 printable ASCII') !== false;
+        });
+    }
+    foreach ([42, 1.5, ['k']] as $value) {
+        $t = new FakeTransport();
+        T::throws(function () use ($t, $value) { fake_client($t)->folders->create(['name' => 'a'], ['idempotency_key' => $value]); }, InvalidArgumentException::class, 'idempotency_key ' . gettype($value) . ' is refused');
+    }
+    $t = new FakeTransport(FakeTransport::json(201, ['object' => 'folder', 'id' => 1]), FakeTransport::json(201, ['object' => 'folder', 'id' => 1]));
+    $c = fake_client($t);
+    $c->folders->create(['name' => 'a'], ['idempotency_key' => str_repeat('k', 255)]);
+    $c->folders->create(['name' => 'a'], ['idempotency_key' => 'order 42 ~!']);
+    T::same(array_column(array_column($t->requests, 'headers'), 'Idempotency-Key'), [str_repeat('k', 255), 'order 42 ~!'], '255 characters, spaces inside and punctuation are fine');
+
+    $t = new FakeTransport(FakeTransport::error(503, 'api_error', 'service_unavailable', 'down'), FakeTransport::json(201, ['object' => 'folder', 'id' => 1]));
+    T::throws(function () use ($t) { fake_client($t)->folders->create(['name' => 'a'], ['headers' => ['idempotency-key' => ' ']]); }, ServerException::class, 'a blank Idempotency-Key set through headers counts as none: not retried after a 5xx', function () use ($t) {
+        return count($t->requests) === 1;
+    });
+});
+
+T::run('only a 2xx is a success: a 3xx is an ApiException, not retried', function () use ($VIDEO) {
+    foreach ([[301, null], [302, ['object' => 'video']], [303, null], [307, null], [308, null], [304, null]] as [$status, $json]) {
+        $t = new FakeTransport(FakeTransport::json($status, $json, ['Location' => 'https://elsewhere.example/v1/videos']), FakeTransport::json(200, $VIDEO));
+        $c = fake_client($t, $sleeps);
+        T::throws(function () use ($c) { $c->videos->delete('a1b2c3d4e5f60718293a'); }, ApiException::class, "{$status} is thrown", function ($e) use ($t, $status, $c) {
+            return count($t->requests) === 1 && $e->getHttpStatus() === $status && get_class($e) === ApiException::class
+                && strpos($e->getMessage(), 'does not follow redirects') !== false && $c->getLastResponse() === null;
+        });
+    }
+    foreach ([200, 201, 202, 204, 299] as $status) {
+        $t = new FakeTransport(FakeTransport::json($status, $status === 204 ? null : $VIDEO));
+        $result = fake_client($t)->request('GET', '/videos/a');
+        T::ok($status === 204 ? $result === null : $result instanceof Model\Video, "{$status} is a success");
+    }
+    $t = new FakeTransport(new ApiResponse(199, [], ''));
+    T::throws(function () use ($t) { fake_client($t)->videos->list(); }, ApiException::class, 'a status below 200 is not a success either');
+});
+
 T::run('error mapping', function () use ($RATE) {
     $cases = [
         [400, 'invalid_request_error', 'unknown_parameter', InvalidRequestException::class, 'encryption'],
@@ -396,6 +536,83 @@ T::run('secrets stay out of dumps', function () {
     T::ok(strpos($dump, 'wv_live_SSSS') !== false, 'the key prefix is shown, to tell keys apart');
 });
 
+T::run('secrets stay out of property dumps and serialisation', function () {
+    $key = 'wv_live_' . str_repeat('S', 32);
+    $secrets = [$key, 'viewer-secret-value', 'whsec_secret-value'];
+    $leaks = function (string $text) use ($secrets): bool {
+        foreach ($secrets as $secret) {
+            if (strpos($text, $secret) !== false) {
+                return true;
+            }
+        }
+        return false;
+    };
+    $t = new FakeTransport(FakeTransport::json(200, ['object' => 'account', 'id' => 7]), FakeTransport::json(200, ['object' => 'account', 'id' => 7]));
+    $client = new Client($key, ['viewer_sign_secret' => 'viewer-secret-value', 'webhook_secret' => 'whsec_secret-value', 'transport' => $t]);
+
+    // Symfony VarDumper (Laravel's dd() and dump()) starts from the (array) cast and only adds
+    // the __debugInfo() entries on top, so the properties themselves must hold no secret.
+    T::ok(!$leaks(print_r((array) $client, true)), '(array) $client holds neither the key nor the secrets');
+    T::ok(!$leaks(var_export((array) $client, true)), 'var_export((array) $client) shows neither');
+    T::ok(!$leaks((string) @var_export($client, true)), 'var_export($client) shows neither');
+    T::ok(!$leaks(print_r(get_object_vars($client), true)), 'the object\'s own properties hold neither');
+    $debug = $client->__debugInfo();
+    T::ok($debug['options']['viewer_sign_secret'] === '[redacted]' && $debug['options']['webhook_secret'] === '[redacted]', '__debugInfo() still says which secrets are set');
+
+    T::throws(function () use ($client) { serialize($client); }, LogicException::class, 'serialize($client) throws', function ($e) use ($leaks) {
+        return $e->getMessage() === 'A Wolvy client cannot be serialised; build it again from configuration.' && !$leaks($e->getMessage());
+    });
+    T::throws(function () { unserialize('O:12:"Wolvy\\Client":0:{}'); }, LogicException::class, 'unserialize() of a client throws');
+
+    // The key and secrets still work, and a clone keeps them after the original is gone.
+    $client->account->retrieve();
+    T::same($t->last()['headers']['Authorization'], 'Bearer ' . $key, 'the key still reaches the Authorization header');
+    $vt = $client->signViewerToken('u1', 600, 'vidA1');
+    T::same(\Wolvy\ViewerToken::verify($vt, 'viewer-secret-value', 'vidA1'), 'u1', 'the viewer signing secret still signs');
+    $copy = clone $client;
+    unset($client);
+    $copy->account->retrieve();
+    T::same($t->last()['headers']['Authorization'], 'Bearer ' . $key, 'a clone keeps the key after the original is destroyed');
+    T::same(\Wolvy\ViewerToken::verify($copy->signViewerToken('u2', 600, 'vidA1'), 'viewer-secret-value', 'vidA1'), 'u2', 'a clone keeps the signing secret');
+    T::ok($copy->verifyWebhook('{"id":"evt_1","type":"video.ready"}', \Wolvy\Webhook::sign('{"id":"evt_1","type":"video.ready"}', 'whsec_secret-value')) instanceof \Wolvy\Model\WebhookEvent, 'a clone keeps the webhook secret');
+    $fresh = new Client($key, ['viewer_sign_secret' => 'viewer-secret-value', 'webhook_secret' => 'whsec_secret-value']);
+    T::ok(!$leaks(print_r((array) clone $fresh, true)), 'a clone holds no secret in its properties either');
+});
+
+T::run('header injection is refused', function () use ($VIDEO) {
+    foreach (["order-1\r\nX-Injected: 1" => 'CR LF', "order-1\nX" => 'LF', "order-1\0" => 'NUL'] as $value => $label) {
+        $t = new FakeTransport(FakeTransport::json(201, ['object' => 'folder', 'id' => 1]));
+        T::throws(function () use ($t, $value) { fake_client($t)->folders->create(['name' => 'a'], ['idempotency_key' => $value]); }, InvalidArgumentException::class, "idempotency_key with {$label} is refused");
+        T::same(count($t->requests), 0, "…before anything is sent ({$label})");
+    }
+    $bad = [
+        [['X-Trace' => "a\r\nX-Injected: 1"], 'a value with CR LF'],
+        [['X-Trace' => "a\nb"], 'a value with LF'],
+        [['X-Trace' => "a\0b"], 'a value with NUL'],
+        [["X-Trace\r\nX-Injected" => 'a'], 'a name with CR LF'],
+        [["X-Tr\0ace" => 'a'], 'a name with NUL'],
+    ];
+    foreach ($bad as [$headers, $label]) {
+        $t = new FakeTransport(FakeTransport::json(200, $VIDEO));
+        T::throws(function () use ($t, $headers) { fake_client($t)->videos->retrieve('a1b2c3d4e5f60718293a', ['headers' => $headers]); }, InvalidArgumentException::class, "per-call headers: {$label} is refused");
+        T::same(count($t->requests), 0, "…before anything is sent ({$label})");
+    }
+    $t = new FakeTransport(FakeTransport::json(200, $VIDEO));
+    fake_client($t)->videos->retrieve('a1b2c3d4e5f60718293a', ['headers' => ['X-Trace' => 'a b: c']]);
+    T::same($t->last()['headers']['X-Trace'], 'a b: c', 'an ordinary header value is sent as is');
+    T::throws(function () { (new \Wolvy\Http\CurlTransport())->request('GET', 'http://127.0.0.1:1/', ['X-A' => "a\r\nX-B: b"], null, []); }, InvalidArgumentException::class, 'the cURL transport refuses a header with a line break too');
+    T::throws(function () { new Client("wv_live_x\0y"); }, InvalidArgumentException::class, 'a key with a NUL character is refused');
+});
+
+T::run('base_url must be https, except on this machine', function () {
+    foreach (['http://api.wolvy.net/v1', 'http://10.0.0.5/v1', 'http://localhost.example.com/v1', 'ftp://api.wolvy.net/v1', "https://api.wolvy.net/v1\n", 'https://api.wolvy.net/v1 x'] as $url) {
+        T::throws(function () use ($url) { new Client('k', ['base_url' => $url]); }, InvalidArgumentException::class, 'base_url refused: ' . json_encode($url));
+    }
+    foreach (['https://api.wolvy.net/v1', 'HTTPS://api.wolvy.net/v1', 'http://localhost:8221/v1', 'http://127.0.0.1:8221/v1', 'http://[::1]:8221/v1', 'http://LOCALHOST/v1'] as $url) {
+        T::same((new Client('k', ['base_url' => $url]))->getBaseUrl(), $url, 'base_url accepted: ' . $url);
+    }
+});
+
 T::run('playback tokens: no Idempotency-Key by default, still retried', function () {
     $token = ['object' => 'playback_token', 'video_id' => 'vid1', 'viewer_id' => 'u', 'vt' => 'p.s'];
 
@@ -432,4 +649,74 @@ T::run('playback tokens: no Idempotency-Key by default, still retried', function
     $t = new FakeTransport(FakeTransport::json(201, ['object' => 'folder', 'id' => 1]));
     fake_client($t)->folders->create(['name' => 'x']);
     T::ok(isset($t->last()['headers']['Idempotency-Key']), 'other POSTs still get a key by default');
+});
+
+T::section('Client: offline downloads');
+
+T::run('playback tokens: allow_download', function () {
+    $answer = function ($dl) {
+        return FakeTransport::json(201, ['object' => 'playback_token', 'video_id' => 'vid1', 'viewer_id' => 'u', 'bound_to_video' => true, 'allow_download' => $dl, 'vt' => 'p.s']);
+    };
+    $t = new FakeTransport($answer(7), $answer(true), $answer(false), $answer(false));
+    $c = fake_client($t);
+
+    $token = $c->playback->createToken('vid1', ['viewer_id' => 'u', 'ttl_seconds' => 3600, 'allow_download' => 7]);
+    T::same($t->last()['url'], 'https://api.wolvy.net/v1/videos/vid1/playback-tokens', 'POST /v1/videos/{id}/playback-tokens');
+    T::same($t->last()['body'], '{"viewer_id":"u","ttl_seconds":3600,"allow_download":7}', 'days: the body carries "allow_download":7');
+    T::ok($token instanceof Model\PlaybackToken && $token->allow_download === 7, 'the answer\'s allow_download reads as the number of days');
+
+    $token = $c->playback->createToken('vid1', ['viewer_id' => 'u', 'allow_download' => true]);
+    T::same($t->last()['body'], '{"viewer_id":"u","allow_download":true}', 'true: the body carries "allow_download":true');
+    T::same($token->allow_download, true, 'allow_download true in the answer');
+
+    $token = $c->playback->createToken('vid1', ['viewer_id' => 'u', 'allow_download' => false]);
+    T::same($t->last()['body'], '{"viewer_id":"u","allow_download":false}', 'false is sent as given');
+    T::same($token->allow_download, false, 'allow_download false in the answer');
+
+    $c->playback->createToken('vid1', ['viewer_id' => 'u']);
+    T::same($t->last()['body'], '{"viewer_id":"u"}', 'absent: nothing added to the body');
+});
+
+T::run('viewers->revokeDownloads()', function () {
+    $t = new FakeTransport(FakeTransport::json(200, ['object' => 'downloads_revoked', 'viewer_id' => 'user 8813@x', 'revoked' => 2]));
+    $result = fake_client($t)->viewers->revokeDownloads('user 8813@x');
+    $sent = $t->last();
+    T::same($sent['method'], 'DELETE', 'DELETE');
+    T::same($sent['url'], 'https://api.wolvy.net/v1/viewers/user%208813%40x/downloads', 'to /v1/viewers/{viewer_id}/downloads, the id URL-encoded');
+    T::ok($sent['body'] === null && !isset($sent['headers']['Content-Type']) && !isset($sent['headers']['Idempotency-Key']), 'no body, no Idempotency-Key');
+    T::ok($result instanceof Model\DownloadsRevoked, 'returns a Model\\DownloadsRevoked');
+    T::same([$result->object, $result->viewer_id, $result->revoked], ['downloads_revoked', 'user 8813@x', 2], 'object, viewer_id, revoked');
+    T::same(get_class(WolvyObject::constructFrom(['object' => 'downloads_revoked'])), Model\DownloadsRevoked::class, '`downloads_revoked` maps to its class');
+
+    $t = new FakeTransport();
+    T::throws(function () use ($t) { fake_client($t)->viewers->revokeDownloads('a/b'); }, InvalidArgumentException::class, 'an id with "/" is refused before sending', function () use ($t) {
+        return $t->requests === [];
+    });
+    T::throws(function () use ($t) { fake_client($t)->viewers->revokeDownloads('  a/b  '); }, InvalidArgumentException::class, 'also once trimmed');
+    T::throws(function () use ($t) { fake_client($t)->viewers->revokeDownloads(''); }, InvalidArgumentException::class, 'an empty id is refused');
+    T::throws(function () use ($t) { fake_client($t)->viewers->revokeDownloads(" \t\n"); }, InvalidArgumentException::class, 'an id that is only spaces is refused');
+
+    $t = new FakeTransport(...array_fill(0, 4, FakeTransport::json(200, ['object' => 'downloads_revoked', 'viewer_id' => 'user-8813', 'revoked' => 1])));
+    $c = fake_client($t);
+    foreach (["  user-8813\n", "\tuser-8813\r\n", "\0user-8813\x0B"] as $id) {
+        $c->viewers->revokeDownloads($id);
+    }
+    T::same(array_unique(array_column($t->requests, 'url')), ['https://api.wolvy.net/v1/viewers/user-8813/downloads'], 'the id is trimmed as signing trims it');
+    $c->viewers->revokeDownloads("\u{a0}user-8813");
+    T::same($t->last()['url'], 'https://api.wolvy.net/v1/viewers/%C2%A0user-8813/downloads', 'only PHP\'s trim() characters: a no-break space stays');
+    T::same(\Wolvy\ViewerToken::normaliseViewerId("  user-8813\n"), 'user-8813', '…which is what signing keeps');
+
+    $t = new FakeTransport(FakeTransport::error(503, 'api_error', 'service_unavailable', 'Offline downloads are not available.'));
+    T::throws(function () use ($t) { fake_client($t)->viewers->revokeDownloads('u', ['max_retries' => 0]); }, ServerException::class, '503 service_unavailable is a ServerException', function (\Throwable $e) {
+        return $e->getMessage() === 'Offline downloads are not available.';
+    });
+});
+
+T::run('player settings: offline', function () {
+    $offline = ['enabled' => true, 'days' => 7, 'devices' => 2, 'allow_software_drm' => false];
+    $t = new FakeTransport(FakeTransport::json(200, ['object' => 'player_settings', 'offline' => $offline]), FakeTransport::json(200, ['object' => 'player_settings', 'offline' => null]));
+    $c = fake_client($t);
+    $settings = $c->account->retrievePlayerSettings();
+    T::same([$settings->offline->enabled, $settings->offline->days, $settings->offline->devices, $settings->offline->allow_software_drm], [true, 7, 2, false], 'offline: enabled, days, devices, allow_software_drm');
+    T::same($c->account->retrievePlayerSettings()->offline, null, 'a null offline is returned as null');
 });

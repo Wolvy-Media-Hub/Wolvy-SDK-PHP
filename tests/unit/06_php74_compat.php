@@ -63,11 +63,12 @@ T::run('scan', function () {
             $prev = $i > 0 ? $tokens[$i - 1] : null;
             $next = $i + 1 < $count ? $tokens[$i + 1] : null;
 
-            // Attributes: only #[\ReturnTypeWillChange], alone on its line (a comment on 7.4).
+            // Attributes: only #[\ReturnTypeWillChange] and #[\SensitiveParameter], each alone on
+            // its line (a comment on 7.4).
             if (defined('T_ATTRIBUTE') && is_array($t) && $t[0] === T_ATTRIBUTE) {
                 $lineText = explode("\n", $code)[$t[2] - 1];
-                if (trim($lineText) !== '#[\ReturnTypeWillChange]') {
-                    $problems[] = "{$relative}:{$t[2]} attribute other than a lone #[\\ReturnTypeWillChange]";
+                if (!in_array(trim($lineText), ['#[\ReturnTypeWillChange]', '#[\SensitiveParameter]'], true)) {
+                    $problems[] = "{$relative}:{$t[2]} attribute other than a lone #[\\ReturnTypeWillChange] or #[\\SensitiveParameter]";
                 }
             }
 
@@ -132,7 +133,8 @@ T::run('scan', function () {
                 $params = [[]];
                 for ($j = $j + 1; $j < $count; $j++) {
                     $tk = $tokens[$j];
-                    if ($tk === '(' || $tk === '[' || $tk === '{') {
+                    // "#[" opens an attribute that "]" closes (PHP 8 tokenises it as T_ATTRIBUTE).
+                    if ($tk === '(' || $tk === '[' || $tk === '{' || (defined('T_ATTRIBUTE') && is_array($tk) && $tk[0] === T_ATTRIBUTE)) {
                         $depth++;
                     } elseif ($tk === ')' || $tk === ']' || $tk === '}') {
                         if ($depth === 0) {

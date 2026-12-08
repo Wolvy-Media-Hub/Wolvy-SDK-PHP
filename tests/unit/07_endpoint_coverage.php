@@ -1,10 +1,11 @@
 <?php
 /**
  * One SDK method per Developer API endpoint. The table below is the reference's endpoint list
- * (Wolvy-Docs-UI/src/data/api.js, 2026-11-19): every entry is called on a fake transport and
- * must send its method to its path. When the docs and the API source are checked out beside
- * this repository (or WOLVY_DOCS_API_JS / WOLVY_API_ROUTES point at them), the table is also
- * compared with both, so a new endpoint fails this test until the SDK has a method for it.
+ * (docs.wolvy.net/api/, 2026-12-08) plus the routes the API serves that the reference
+ * does not list yet ($NOT_IN_DOCS_YET): every entry is called on a fake transport and must send
+ * its method to its path. When the docs and the API source are checked out beside this
+ * repository (or WOLVY_DOCS_API_JS / WOLVY_API_ROUTES point at them), the table is also compared
+ * with both, so a new endpoint fails this test until the SDK has a method for it.
  */
 
 use Wolvy\Client;
@@ -58,6 +59,7 @@ $ENDPOINTS = [
     'list-viewers'            => ['GET', '/v1/viewers', function (Client $c) { return $c->viewers->list(); }],
     'get-viewer'              => ['GET', '/v1/viewers/{viewer_id}', function (Client $c) { return $c->viewers->retrieve('user-8813'); }],
     'sharing-report'          => ['GET', '/v1/analytics/sharing', function (Client $c) { return $c->viewers->listSharing(); }],
+    'revoke-viewer-downloads' => ['DELETE', '/v1/viewers/{viewer_id}/downloads', function (Client $c) { return $c->viewers->revokeDownloads('user-8813'); }],
     'list-security-events'    => ['GET', '/v1/security-events', function (Client $c) { return $c->securityEvents->list(); }],
     'list-webhook-endpoints'  => ['GET', '/v1/webhook-endpoints', function (Client $c) { return $c->webhookEndpoints->list(); }],
     'create-webhook-endpoint' => ['POST', '/v1/webhook-endpoints', function (Client $c) { return $c->webhookEndpoints->create(['url' => 'https://x.test', 'events' => ['video.ready']]); }],
@@ -68,10 +70,14 @@ $ENDPOINTS = [
     'list-webhook-deliveries' => ['GET', '/v1/webhook-deliveries', function (Client $c) { return $c->webhookDeliveries->list(); }],
 ];
 
+// Live on the API but not in the reference yet: left out of the docs comparison
+// while the docs lack them. Empty: the reference lists every route.
+$NOT_IN_DOCS_YET = [];
+
 $SAMPLE = ['{id}' => null, '{tag}' => 'Week%201', '{language}' => 'en', '{index}' => '0', '{session_id}' => 'sess1', '{viewer_id}' => 'user-8813'];
 
 T::run('every endpoint has a method that sends the right request', function () use ($ENDPOINTS, $SAMPLE) {
-    T::same(count($ENDPOINTS), 54, '54 endpoints in the reference');
+    T::same(count($ENDPOINTS), 55, '55 endpoints in the reference');
     $wrong = [];
     foreach ($ENDPOINTS as $id => [$method, $path, $call]) {
         $answer = $method === 'DELETE' ? FakeTransport::json(204, null) : FakeTransport::json(200, ['object' => 'x']);
@@ -91,10 +97,10 @@ T::run('every endpoint has a method that sends the right request', function () u
             $wrong[] = "{$id}: sent {$sent['method']} {$sent['url']}, expected {$method} {$expectedUrl}";
         }
     }
-    T::ok($wrong === [], 'each of the 54 sends its documented method and path', implode(PHP_EOL . '        ', $wrong));
+    T::ok($wrong === [], 'each of the 55 sends its documented method and path', implode(PHP_EOL . '        ', $wrong));
 });
 
-T::run('the table matches the docs and the API source', function () use ($ENDPOINTS) {
+T::run('the table matches the docs and the API source', function () use ($ENDPOINTS, $NOT_IN_DOCS_YET) {
     $mine = [];
     foreach ($ENDPOINTS as $id => [$method, $path]) {
         $mine[$id] = $method . ' ' . $path;
@@ -109,10 +115,15 @@ T::run('the table matches the docs and the API source', function () use ($ENDPOI
         }
         ksort($docs);
         $sorted = $mine;
+        foreach ($NOT_IN_DOCS_YET as $id) {
+            if (!isset($docs[$id])) {
+                unset($sorted[$id]);
+            }
+        }
         ksort($sorted);
         T::same($sorted, $docs, 'identical to the endpoints of ' . realpath($apiJs));
     } else {
-        echo '  (skipped: Wolvy-Docs-UI/src/data/api.js not found; set WOLVY_DOCS_API_JS)', PHP_EOL;
+        echo '  (skipped: the docs source was not found; set WOLVY_DOCS_API_JS)', PHP_EOL;
     }
 
     $routesFile = getenv('WOLVY_API_ROUTES') ?: dirname(__DIR__, 3) . '/Wolvy-APIs/app/routes.php';
@@ -127,6 +138,6 @@ T::run('the table matches the docs and the API source', function () use ($ENDPOI
         sort($values);
         T::same($values, $routes, 'identical to the routes of ' . realpath($routesFile));
     } else {
-        echo '  (skipped: Wolvy-APIs/app/routes.php not found; set WOLVY_API_ROUTES)', PHP_EOL;
+        echo '  (skipped: the API\'s route list was not found; set WOLVY_API_ROUTES)', PHP_EOL;
     }
 });

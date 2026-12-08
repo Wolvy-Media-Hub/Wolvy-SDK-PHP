@@ -17,6 +17,37 @@ T::run('no answer', function () {
     }, ConnectionException::class, 'a refused connection is a ConnectionException', function ($e) {
         return $e->getCurlErrno() === 7 && !$e->isTimeout() && strpos($e->getMessage(), 'secret-person') === false && strpos($e->getMessage(), '/v1/videos?…') !== false;
     });
+    T::throws(function () use ($transport) {
+        $transport->request('DELETE', 'http://127.0.0.1:1/v1/videos/a/chapters/0', [], null, ['timeout' => 5, 'connect_timeout' => 2]);
+    }, ConnectionException::class, 'a refused connection was not sent: wasNotSent()', function ($e) {
+        return $e->wasNotSent();
+    });
+    T::throws(function () use ($transport) {
+        $transport->request('DELETE', 'http://wolvy-sdk-test.invalid/v1/videos/a', [], null, ['timeout' => 5, 'connect_timeout' => 2]);
+    }, ConnectionException::class, 'a host name that does not resolve: not sent either', function ($e) {
+        return $e->getCurlErrno() === 6 && $e->wasNotSent();
+    });
+
+    // A server that accepts the connection and never answers: the request went out.
+    $server = stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
+    if ($server === false) {
+        T::ok(false, 'a local listening socket', $errstr);
+    } else {
+        $address = stream_socket_get_name($server, false);
+        T::throws(function () use ($transport, $address) {
+            $transport->request('DELETE', "http://{$address}/v1/videos/a/chapters/0", [], null, ['timeout' => 0.3, 'connect_timeout' => 2]);
+        }, ConnectionException::class, 'a timeout after connecting may have been sent: not wasNotSent()', function ($e) {
+            return $e->isTimeout() && !$e->wasNotSent();
+        });
+        $sleeps = [];
+        $client = new Client('wv_live_' . str_repeat('A', 32), ['base_url' => "http://{$address}/v1", 'timeout' => 0.3, 'sleep' => function (float $s) use (&$sleeps) {
+            $sleeps[] = $s;
+        }]);
+        T::throws(function () use ($client) { $client->chapters->delete('a', 0); }, ConnectionException::class, 'through the client: that DELETE is not retried', function () use (&$sleeps) {
+            return $sleeps === [];
+        });
+        fclose($server);
+    }
 
     $sleeps = [];
     $client = new Client('wv_live_' . str_repeat('A', 32), ['base_url' => 'http://127.0.0.1:1/v1', 'sleep' => function (float $s) use (&$sleeps) {

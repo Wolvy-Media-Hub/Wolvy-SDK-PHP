@@ -4,6 +4,8 @@ namespace Wolvy\Http;
 
 use Wolvy\ApiResponse;
 use Wolvy\Exception\ConnectionException;
+use Wolvy\Exception\InvalidArgumentException;
+use Wolvy\Sensitive;
 
 /**
  * The default transport, on ext-curl. One handle per transport, reset between requests, so
@@ -11,11 +13,27 @@ use Wolvy\Exception\ConnectionException;
  */
 final class CurlTransport implements TransportInterface
 {
+    /**
+     * cURL errors that come before any byte of the request is sent: the proxy or the host name
+     * did not resolve, or no connection could be opened (CURLE_COULDNT_RESOLVE_PROXY,
+     * CURLE_COULDNT_RESOLVE_HOST, CURLE_COULDNT_CONNECT). A timeout may come after the request left.
+     */
+    const NOT_SENT_ERRORS = [5, 6, 7];
+
     /** @var resource|\CurlHandle|null */
     private $handle;
 
-    public function request(string $method, string $url, array $headers, ?string $body, array $options): ApiResponse
-    {
+    public function request(
+        string $method,
+        string $url,
+        #[\SensitiveParameter]
+        array $headers,
+        ?string $body,
+        array $options
+    ): ApiResponse {
+        // The Authorization header out of the parameter, so no exception thrown below carries it
+        // in its trace, on any PHP version.
+        $headerValues = Sensitive::take($headers);
         if ($this->handle === null) {
             $handle = curl_init();
             if ($handle === false) {
@@ -28,7 +46,11 @@ final class CurlTransport implements TransportInterface
         $ch = $this->handle;
 
         $headerLines = [];
-        foreach ($headers as $name => $value) {
+        foreach ($headerValues as $name => $value) {
+            // A CR, LF or NUL would end the header line early and start another one.
+            if (strpbrk($name . $value, "\r\n\0") !== false) {
+                throw new InvalidArgumentException('A header name or value contains a line break or a NUL character.');
+            }
             $headerLines[] = $name . ': ' . $value;
         }
         // Never wait for a "100 Continue" the API does not send.
@@ -41,7 +63,6 @@ final class CurlTransport implements TransportInterface
         $curlOptions = [
             CURLOPT_URL            => $url,
             CURLOPT_CUSTOMREQUEST  => $method,
-            CURLOPT_HTTPHEADER     => $headerLines,
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_PROTOCOLS      => CURLPROTO_HTTPS | CURLPROTO_HTTP,
@@ -75,6 +96,9 @@ final class CurlTransport implements TransportInterface
             $curlOptions[CURLOPT_CAINFO] = (string) $options['ca_bundle'];
         }
         curl_setopt_array($ch, $curlOptions);
+        // Set apart, so an error raised by curl_setopt_array() (a NUL byte in ca_bundle, say) never
+        // shows the Authorization header among its arguments.
+        curl_setopt($ch, CURLOPT_HTTPHEADER, $headerLines);
 
         $responseBody = curl_exec($ch);
         if ($responseBody === false) {
@@ -83,7 +107,9 @@ final class CurlTransport implements TransportInterface
             $this->close();
             throw new ConnectionException(
                 sprintf('Could not reach the Wolvy API (%s %s): %s [cURL %d]', $method, self::redact($url), $error, $errno),
-                $errno
+                $errno,
+                null,
+                in_array($errno, self::NOT_SENT_ERRORS, true)
             );
         }
 

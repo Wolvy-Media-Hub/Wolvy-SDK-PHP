@@ -4,6 +4,77 @@ All notable changes to `wolvy/wolvy-php`. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/).
 
+## 2.1.0 (2026-12-09)
+
+Offline downloads: viewers can download a video and watch it offline in your own apps built on the
+Wolvy mobile SDKs 1.0.0 or later. The account turns it on under Settings → Offline. Nothing changes
+for a token that does not allow a download.
+
+### Added
+
+- A last, optional `$allowDownload` argument when signing: `true` for the account's number of
+  days, or 1 to 30 for fewer. It adds the `dl` claim after `video`, byte-identical to the API.
+  `null` or `false` (the default) adds nothing; anything else throws `InvalidArgumentException`.
+  `$wolvy->signViewerToken($viewerId, $ttl, $videoId, $allowDownload)`;
+  `Wolvy::signViewerToken($viewerId, $ttl, $secret, $videoId, $now, $allowDownload)`,
+  `\Wolvy\signViewerToken()`, `ViewerToken::sign()` and `create()` the same.
+  `create()` also returns `allow_download` (false, true or the days).
+- `playback->createToken()` documents `allow_download`, and `PlaybackToken::$allow_download`.
+- `$wolvy->viewers->revokeDownloads($viewerId)`: `DELETE /v1/viewers/{viewer_id}/downloads`
+  (scope `playback:sign`). Returns `Model\DownloadsRevoked` (`viewer_id`, `revoked`). The id is
+  trimmed as signing and the API trim it. A viewer id containing `/` can be signed, but its
+  downloads cannot be revoked through the API, so `revokeDownloads()` refuses it.
+- `ConnectionException::wasNotSent()`: true when the request certainly never left (the host name
+  did not resolve, or no connection could be opened). A transport of your own can say so through
+  the constructor's new last argument.
+- `PlayerSettings::$offline`: `{enabled, days, devices, allow_software_drm}`.
+- README: an "Offline downloads" section.
+
+### Security
+
+- The API key and the `viewer_sign_secret` and `webhook_secret` options are no longer stored in
+  the client's properties. Laravel's `dd()` and `dump()` (Symfony VarDumper), `var_export()` and
+  `(array)` casts used to show them in full, as VarDumper reads the properties and only adds the
+  `__debugInfo()` entries; `var_dump()` and `print_r()` still show the redacted configuration.
+  A clone keeps them.
+- `serialize()` of a `Wolvy\Client` (a queued job holding one, say) throws a `LogicException`
+  instead of writing the key and secrets in clear; `unserialize()` throws too. Build the client
+  again from configuration where it is needed.
+- The API key, the secrets and the request headers stay out of exception stack traces on every
+  PHP version. Their parameters carry `#[\SensitiveParameter]` (PHP 8.2 and later), and each
+  function that takes one replaces it with `[redacted]` in its own arguments as it starts, which
+  covers PHP 7.4 to 8.1, where the attribute is a comment: with `zend.exception_ignore_args = Off`
+  an unsigned webhook delivery used to put the webhook secret in the exception's trace.
+  `curl_setopt_array()` no longer receives the `Authorization` header, so an error it raises
+  cannot show it either.
+- An `idempotency_key`, or a per-call header name or value, that contains CR, LF or NUL throws
+  `InvalidArgumentException` before anything is sent (the cURL transport checks every header
+  too). An API key with any character outside printable ASCII is refused, not only whitespace.
+- An `idempotency_key` must be 1 to 255 printable ASCII characters, not only spaces. A blank one
+  used to be sent as an empty header, which the API reads as no key, while the SDK still retried
+  the `POST` as if it had one.
+- `base_url` must use `https://`; plain `http://` is accepted only for `localhost`, `127.0.0.1`
+  and `[::1]`, so the API key is never sent unencrypted. A `base_url` with whitespace or control
+  characters is refused.
+
+### Fixed
+
+- A `DELETE` is retried only after a `429`, or after a connection error that came before the
+  request was sent (`ConnectionException::wasNotSent()`). It used to be retried after any network
+  error or 5xx too. Chapters and moments are deleted by position and the rest renumbered, so a
+  retry after a lost answer could delete the next one; any other repeated `DELETE` answered 404
+  for what the first attempt had deleted. A connection error before sending is now retried for a
+  `POST` without an `Idempotency-Key` as well.
+- A `PATCH` to a chapter or moment (`chapters->update()`, `moments->update()`) follows the same
+  rule as a `DELETE`: it names the item by position and an edit can re-sort the list, so a repeat
+  could change another item.
+- Only a 2xx answer is a success. A 3xx (redirects are not followed) used to be returned as one,
+  so a call could return `null` or an object built from the redirect's body; it now throws an
+  `ApiException` that says the redirect was not followed, and is not retried.
+- A video id with a trailing line break (`"abc\n"`) is refused by `embedUrl()` and `deepLink()`,
+  as the player refuses it; the same for an account id, and for numeric path segments. Patterns
+  ending in `$` now use the `D` modifier, so `$` matches only at the very end.
+
 ## 2.0.0 (2026-11-22)
 
 Wolvy now refuses viewer tokens that name no video, for every account. Every token is signed for

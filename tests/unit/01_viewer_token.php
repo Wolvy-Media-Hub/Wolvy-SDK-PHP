@@ -3,10 +3,10 @@
  * signViewerToken(): the published test vector, Wolvy's own verifier, the API's limits and the
  * API's exact JSON spelling. Every token names its video (required by Wolvy since 2026-11-22).
  *
- * The verifier is the origin's real Wolvy-Backend/viewer_token.php when it can be found (env
- * WOLVY_ORIGIN_VIEWER_TOKEN, or the sibling checkout ../Wolvy-Backend), else the pinned
- * transcription below. The API's own minting code (Wolvy-APIs/app/src/Wire/ViewerToken.php) is
- * compared too when it can be found (env WOLVY_API_VIEWER_TOKEN, or ../Wolvy-APIs).
+ * The verifier is the player server's own token code when it can be found (env
+ * WOLVY_ORIGIN_VIEWER_TOKEN, or a checkout beside this one), else the pinned transcription in
+ * tests/support/origin_verifier.php. The API's own minting code is compared too when it can be
+ * found (env WOLVY_API_VIEWER_TOKEN, or a checkout beside this one).
  */
 
 use Wolvy\Exception\InvalidArgumentException;
@@ -131,18 +131,78 @@ T::run('JSON spelled as the API spells it', function () use ($SECRET) {
     T::same($json, "{\"vid\":\"\\u00fcn\\u00ef\\/c\\u00f4d\\u00e9\",\"exp\":1600,\"video\":\"vidA1\"}", 'PHP\'s default json_encode: "/" and non-ASCII escaped; video last');
 });
 
+// The docs vector with a download claim, made by the API's own minting code with time() pinned
+// to $EXP - 3600 (2026-12-08). The claim comes last: vid, exp, video, dl.
+$DL_VECTORS = [
+    'true' => [true, 'eyJ2aWQiOiJ1c2VyLTg4MTMiLCJleHAiOjE3OTAwMDAwMDAsInZpZGVvIjoiYTFiMmMzZDRlNWY2MDcxODI5M2EiLCJkbCI6dHJ1ZX0.u_fHEUHBLaao-hAXMWoqJNItrk7dqMr8UiAwNZoUbGA'],
+    '7'    => [7, 'eyJ2aWQiOiJ1c2VyLTg4MTMiLCJleHAiOjE3OTAwMDAwMDAsInZpZGVvIjoiYTFiMmMzZDRlNWY2MDcxODI5M2EiLCJkbCI6N30.o9a6rodHcwvcGRtAYnSGZSS-m82Va9-y50YTKQ0Flzs'],
+    '1'    => [1, 'eyJ2aWQiOiJ1c2VyLTg4MTMiLCJleHAiOjE3OTAwMDAwMDAsInZpZGVvIjoiYTFiMmMzZDRlNWY2MDcxODI5M2EiLCJkbCI6MX0.b63RLlCBE4J86ZW7CO5DupJ0ZjS_1wiNZYy7ngxw-XM'],
+    '30'   => [30, 'eyJ2aWQiOiJ1c2VyLTg4MTMiLCJleHAiOjE3OTAwMDAwMDAsInZpZGVvIjoiYTFiMmMzZDRlNWY2MDcxODI5M2EiLCJkbCI6MzB9.hxKtQe_6RUAbSb2qC6NabbjOIlF3fxIBKliwAnnyCfQ'],
+];
+
+T::run('offline downloads: the dl claim', function () use ($SECRET, $VIDEO, $VECTOR, $EXP, $DL_VECTORS) {
+    $now = $EXP - 3600;
+    foreach ($DL_VECTORS as $label => [$dl, $expected]) {
+        T::same(Wolvy::signViewerToken('user-8813', 3600, $SECRET, $VIDEO, $now, $dl), $expected, "allowDownload {$label}: the vector made by the API's mint() (fixed exp)");
+    }
+    T::same(\Wolvy\signViewerToken('user-8813', 3600, $SECRET, $VIDEO, $now, 7), $DL_VECTORS['7'][1], '\\Wolvy\\signViewerToken() takes it too');
+    T::same(ViewerToken::sign('user-8813', 3600, $SECRET, $VIDEO, $now, true), $DL_VECTORS['true'][1], 'ViewerToken::sign() takes it too');
+
+    $json = function (string $vt): string {
+        return (string) base64_decode(strtr(explode('.', $vt)[0], '-_', '+/'));
+    };
+    T::same($json($DL_VECTORS['true'][1]), '{"vid":"user-8813","exp":1790000000,"video":"a1b2c3d4e5f60718293a","dl":true}', 'true: "dl":true, after the video');
+    T::same($json($DL_VECTORS['7'][1]), '{"vid":"user-8813","exp":1790000000,"video":"a1b2c3d4e5f60718293a","dl":7}', 'days: "dl":7, a JSON number');
+    T::same(array_keys((array) ViewerToken::decode($DL_VECTORS['7'][1])), ['vid', 'exp', 'video', 'dl'], 'claim order: vid, exp, video, dl');
+
+    T::same(Wolvy::signViewerToken('user-8813', 3600, $SECRET, $VIDEO, $now), $VECTOR, 'absent: no claim, the docs vector unchanged');
+    T::same(Wolvy::signViewerToken('user-8813', 3600, $SECRET, $VIDEO, $now, null), $VECTOR, 'null: no claim');
+    T::same(Wolvy::signViewerToken('user-8813', 3600, $SECRET, $VIDEO, $now, false), $VECTOR, 'false: no claim');
+
+    $created = ViewerToken::create('user-8813', 3600, $SECRET, $VIDEO, $now, 7);
+    T::same([$created['vt'], $created['allow_download']], [$DL_VECTORS['7'][1], 7], 'create() reports allow_download, as the API does');
+    T::same(ViewerToken::create('user-8813', 3600, $SECRET, $VIDEO, $now)['allow_download'], false, 'create(): allow_download false without a claim');
+    T::same(ViewerToken::create('user-8813', 3600, $SECRET, $VIDEO, $now, true)['allow_download'], true, 'create(): allow_download true');
+
+    $invalid = ['0' => 0, '31' => 31, '-1' => -1, '7.0 (a float)' => 7.0, '"7" (a string)' => '7', '"true" (a string)' => 'true', 'an array' => [7], 'an object' => new \stdClass()];
+    foreach ($invalid as $label => $value) {
+        T::throws(function () use ($SECRET, $VIDEO, $value) { Wolvy::signViewerToken('u', 3600, $SECRET, $VIDEO, null, $value); }, InvalidArgumentException::class, "allowDownload {$label} is refused");
+    }
+
+    // A token with the claim still plays (streaming ignores dl), and the origin reads the claim.
+    $fresh = Wolvy::signViewerToken('user-8813', 3600, $SECRET, $VIDEO, null, 7);
+    T::same(verify_viewer_token($fresh, $SECRET, $VIDEO), 'user-8813', 'a token with dl verifies like any other');
+    T::same(ViewerToken::verify($fresh, $SECRET, $VIDEO), 'user-8813', 'and with the SDK\'s verify()');
+    foreach ([[true, true], [7, 7], [1, 1], [30, 30], [null, null], [false, null]] as [$given, $read]) {
+        $payload = ViewerToken::decode(Wolvy::signViewerToken('u', 3600, $SECRET, $VIDEO, null, $given));
+        T::same(viewer_token_dl($payload['dl'] ?? null), $read, 'the origin\'s viewer_token_dl() reads ' . json_encode($given) . ' as ' . json_encode($read));
+    }
+    if (function_exists('viewer_token_check')) {
+        T::same(viewer_token_check($fresh, $SECRET, $VIDEO)['dl'], 7, 'the origin\'s viewer_token_check() reports dl 7');
+    }
+});
+
+T::run('offline downloads on a configured client', function () use ($SECRET, $VIDEO) {
+    $client = new \Wolvy\Client(null, ['viewer_sign_secret' => $SECRET]);
+    T::same(ViewerToken::decode($client->signViewerToken('u', 3600, $VIDEO, true))['dl'], true, '$wolvy->signViewerToken($id, $ttl, $video, true)');
+    T::same(ViewerToken::decode($client->signViewerToken('u', 3600, $VIDEO, 14))['dl'], 14, '$wolvy->signViewerToken($id, $ttl, $video, 14)');
+    T::ok(!array_key_exists('dl', (array) ViewerToken::decode($client->signViewerToken('u', 3600, $VIDEO))), 'no claim by default');
+    T::throws(function () use ($client, $VIDEO) { $client->signViewerToken('u', 3600, $VIDEO, 31); }, InvalidArgumentException::class, '31 days is refused');
+});
+
 $apiMint = getenv('WOLVY_API_VIEWER_TOKEN') ?: dirname(__DIR__, 3) . '/Wolvy-APIs/app/src/Wire/ViewerToken.php';
 if (is_readable($apiMint) && PHP_VERSION_ID >= 70400) {
     T::run('the API\'s own minting code', function () use ($apiMint, $SECRET, $VIDEO) {
+        require_once dirname(__DIR__) . '/support/pinned_api_clock.php'; // before mint() first runs
         require_once $apiMint;
         echo '  (API source: ', realpath($apiMint), ')', PHP_EOL;
         $mint = new \ReflectionMethod(\Wolvy\Api\Wire\ViewerToken::class, 'mint');
         if ($mint->getNumberOfRequiredParameters() < 4) {
-            echo '  (skipped: that Wolvy-APIs checkout still mints tokens without a video)', PHP_EOL;
+            echo '  (skipped: that API source still mints tokens without a video)', PHP_EOL;
             return;
         }
         foreach (['user-8813', ' ünï/côdé 42 ', '<script>"&\'', str_repeat('z', 64)] as $id) {
-            $trimmed = trim($id); // the API's Validate::string() trims before minting
+            $trimmed = trim($id); // the API's input check trims before minting
             for ($try = 0; $try < 3; $try++) {
                 $second = time();
                 $theirs = \Wolvy\Api\Wire\ViewerToken::mint($trimmed, $SECRET, 7200, $VIDEO);
@@ -151,9 +211,35 @@ if (is_readable($apiMint) && PHP_VERSION_ID >= 70400) {
                     break; // same second on both sides
                 }
             }
-            T::same($mine, $theirs['vt'], 'byte-identical to Wire\\ViewerToken::mint() for ' . json_encode($id, JSON_UNESCAPED_UNICODE));
+            T::same($mine, $theirs['vt'], 'byte-identical to the API\'s own minting for ' . json_encode($id, JSON_UNESCAPED_UNICODE));
+        }
+    });
+
+    T::run('the API\'s own minting code: the download claim', function () use ($SECRET, $VIDEO, $EXP, $DL_VECTORS) {
+        $mint = new \ReflectionMethod(\Wolvy\Api\Wire\ViewerToken::class, 'mint');
+        if ($mint->getNumberOfParameters() < 5) {
+            echo '  (skipped: that API source mints no download claim)', PHP_EOL;
+            return;
+        }
+        $now = $EXP - 3600;
+        foreach ([null, true, 1, 7, 30] as $dl) {
+            $GLOBALS['WOLVY_TEST_API_NOW'] = $now;
+            try {
+                $theirs = \Wolvy\Api\Wire\ViewerToken::mint('user-8813', $SECRET, 3600, $VIDEO, $dl);
+            } finally {
+                unset($GLOBALS['WOLVY_TEST_API_NOW']);
+            }
+            T::same($theirs['expires_at'], $EXP, 'mint() ran at the pinned second');
+            T::same(Wolvy::signViewerToken('user-8813', 3600, $SECRET, $VIDEO, $now, $dl), $theirs['vt'], 'byte-identical to mint() with dl ' . json_encode($dl));
+            if ($dl !== null) {
+                T::same($theirs['vt'], $DL_VECTORS[json_encode($dl)][1], 'and to the pinned vector for dl ' . json_encode($dl));
+            }
+        }
+        foreach ([0, 31, -1] as $dl) {
+            T::throws(function () use ($SECRET, $VIDEO, $dl) { \Wolvy\Api\Wire\ViewerToken::mint('u', $SECRET, 3600, $VIDEO, $dl); }, \InvalidArgumentException::class, "mint() refuses dl {$dl}…");
+            T::throws(function () use ($SECRET, $VIDEO, $dl) { Wolvy::signViewerToken('u', 3600, $SECRET, $VIDEO, null, $dl); }, InvalidArgumentException::class, "…and so does the SDK");
         }
     });
 } else {
-    echo '  (skipped: Wolvy-APIs source not found, set WOLVY_API_VIEWER_TOKEN to compare with it)', PHP_EOL;
+    echo '  (skipped: the API source was not found; set WOLVY_API_VIEWER_TOKEN to compare with it)', PHP_EOL;
 }
