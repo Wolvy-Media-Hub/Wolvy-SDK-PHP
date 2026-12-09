@@ -182,6 +182,17 @@ T::run('offline downloads: the dl claim', function () use ($SECRET, $VIDEO, $VEC
     }
 });
 
+T::run('offline downloads: a viewer id of "." or ".."', function () use ($SECRET, $VIDEO) {
+    foreach (['.', '..', " ..\n"] as $id) {
+        foreach ([true, 7] as $dl) {
+            T::throws(function () use ($SECRET, $VIDEO, $id, $dl) { Wolvy::signViewerToken($id, 3600, $SECRET, $VIDEO, null, $dl); }, InvalidArgumentException::class, 'refused with allowDownload ' . json_encode($dl) . ' for ' . json_encode($id) . ': its downloads could not be revoked', function (\Throwable $e) {
+                return strpos($e->getMessage(), 'revokeDownloads()') !== false;
+            });
+        }
+        T::same(ViewerToken::decode(Wolvy::signViewerToken($id, 3600, $SECRET, $VIDEO))['vid'], trim($id), 'a token that only streams is still signed for ' . json_encode($id));
+    }
+});
+
 T::run('offline downloads on a configured client', function () use ($SECRET, $VIDEO) {
     $client = new \Wolvy\Client(null, ['viewer_sign_secret' => $SECRET]);
     T::same(ViewerToken::decode($client->signViewerToken('u', 3600, $VIDEO, true))['dl'], true, '$wolvy->signViewerToken($id, $ttl, $video, true)');

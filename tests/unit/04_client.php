@@ -713,6 +713,11 @@ T::run('viewers->revokeDownloads()', function () {
     T::throws(function () use ($t) { fake_client($t)->viewers->revokeDownloads('  a/b  '); }, InvalidArgumentException::class, 'also once trimmed');
     T::throws(function () use ($t) { fake_client($t)->viewers->revokeDownloads(''); }, InvalidArgumentException::class, 'an empty id is refused');
     T::throws(function () use ($t) { fake_client($t)->viewers->revokeDownloads(" \t\n"); }, InvalidArgumentException::class, 'an id that is only spaces is refused');
+    foreach (['.', '..', ' .. '] as $id) {
+        T::throws(function () use ($t, $id) { fake_client($t)->viewers->revokeDownloads($id); }, InvalidArgumentException::class, 'the id ' . json_encode($id) . ' is refused before sending, saying why', function (\Throwable $e) use ($t) {
+            return $t->requests === [] && strpos($e->getMessage(), 'downloads cannot be revoked') !== false;
+        });
+    }
 
     $t = new FakeTransport(...array_fill(0, 4, FakeTransport::json(200, ['object' => 'downloads_revoked', 'viewer_id' => 'user-8813', 'revoked' => 1])));
     $c = fake_client($t);

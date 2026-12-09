@@ -63,7 +63,8 @@ class ViewersService extends AbstractService
      * licence ends. The id is trimmed as signing trims it, so the id you signed `allowDownload`
      * tokens with finds them. A viewer id containing "/" can be signed but cannot travel in a
      * path, so its downloads cannot be revoked through the API and it is refused here: give
-     * download tokens viewer ids without "/". Retried only after a 429, never after a lost answer.
+     * download tokens viewer ids without "/". An id of "." or ".." is refused too (signing refuses
+     * it with allowDownload). Retried only after a 429, never after a lost answer.
      *
      * @param array<string,mixed> $opts
      */
@@ -72,6 +73,9 @@ class ViewersService extends AbstractService
         $id = trim($viewerId); // as ViewerToken::normaliseViewerId() and the API trim it
         if (strpos($id, '/') !== false) {
             throw new InvalidArgumentException("A viewer id containing '/' cannot travel in a path, so its downloads cannot be revoked through the API.");
+        }
+        if ($id === '.' || $id === '..') {
+            throw new InvalidArgumentException("A viewer id of '{$id}' cannot travel in a path, so its downloads cannot be revoked through the API.");
         }
         return self::cast(
             $this->requestWrite('DELETE', '/viewers/' . self::segment($id, 'viewer id') . '/downloads', [], $opts),

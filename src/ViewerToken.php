@@ -58,6 +58,8 @@ final class ViewerToken
      *                      number of days, 1 to 30 for fewer, null or false for none (the default).
      *                      The downloads of a viewer id containing "/" cannot be revoked through
      *                      the API ($client->viewers->revokeDownloads() needs the id in the path).
+     *                      A viewer id of "." or ".." cannot be in a path at all, so a download
+     *                      token for it is refused.
      *
      * @throws InvalidArgumentException
      */
@@ -97,6 +99,12 @@ final class ViewerToken
         $vid = self::normaliseViewerId($viewerId);
         self::checkVideoId($video);
         $dl = self::downloadClaim($allowDownload);
+        if ($dl !== null && ($vid === '.' || $vid === '..')) {
+            throw new InvalidArgumentException(
+                "A viewer id of '{$vid}' cannot be used with allowDownload: its downloads could not be revoked, "
+                . 'because $client->viewers->revokeDownloads() needs the id in a URL path. Use another viewer id.'
+            );
+        }
 
         if ($ttlSeconds < self::MIN_TTL || $ttlSeconds > self::MAX_TTL) {
             throw new InvalidArgumentException(sprintf(
