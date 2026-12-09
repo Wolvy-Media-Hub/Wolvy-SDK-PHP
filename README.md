@@ -427,6 +427,9 @@ $wolvy->videos->create($params, [
 ]);
 ```
 
+`timeout` and `connect_timeout` given for one call follow the rule of the constructor: seconds
+above 0. Anything else throws an `InvalidArgumentException`.
+
 ## Laravel
 
 The package registers itself (Laravel 8 or later) through package discovery: a shared
