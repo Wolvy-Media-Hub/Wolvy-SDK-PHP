@@ -46,7 +46,7 @@ require __DIR__ . '/vendor/autoload.php';
 use Wolvy\Client;
 use Wolvy\Wolvy;
 
-$wolvy = new Client(getenv('WOLVY_API_KEY'));            // wv_live_… (Settings → API)
+$wolvy = new Client(getenv('WOLVY_API_KEY'));            // wv_live_… (Settings → API keys)
 
 // 1. List the videos that are ready, across every page.
 foreach ($wolvy->videos->listAll(['status' => 'ready']) as $video) {
@@ -426,6 +426,9 @@ $wolvy->videos->create($params, [
     'headers'         => ['X-Debug' => '1'],
 ]);
 ```
+
+`timeout` and `connect_timeout` given for one call follow the rule of the constructor: seconds
+above 0. Anything else throws an `InvalidArgumentException`.
 
 ## Laravel
 

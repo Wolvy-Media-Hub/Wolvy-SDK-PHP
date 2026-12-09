@@ -9,7 +9,7 @@
  *
  * - webhook deliveries (POST to the endpoint URL)     -> recorded, answered 200;
  * - the HEAD probe of a video source URL               -> 200, video/mp4, a Content-Length;
- * - media-server calls (delete_file.php, captions)     -> 200 {"status":"success"}.
+ * - media-server calls (any path ending in .php)       -> 200 {"status":"success"}.
  *
  * Nothing leaves the machine, and the API's code runs unchanged: its SSRF guard sees a public
  * IP literal (203.0.113.10, a documentation range), and curl's TLS check passes against a
@@ -133,7 +133,7 @@ while (true) {
         'body'    => base64_encode($request['body']),
     ], JSON_UNESCAPED_SLASHES) . "\n", FILE_APPEND | LOCK_EX);
 
-    if (preg_match('#/(delete_file|upload_caption|delete_caption|upload_and_notify)\.php$#', $path)) {
+    if (substr($path, -4) === '.php') {
         respond($conn, 200, ['Content-Type' => 'application/json'], '{"status":"success"}');
     } elseif (preg_match('#\.(mp4|mov|mkv|webm|m4v)$#', $path)) {
         $video = str_repeat("\0", 1024);

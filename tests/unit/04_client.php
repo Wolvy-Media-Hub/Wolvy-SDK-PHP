@@ -415,6 +415,10 @@ T::run('options and configuration', function () {
     T::throws(function () { new Client('k', ['base_uri' => 'x']); }, InvalidArgumentException::class, 'an unknown client option is refused');
     T::throws(function () { new Client('k', ['base_url' => 'api.wolvy.net']); }, InvalidArgumentException::class, 'a relative base_url is refused');
     T::throws(function () { new Client('k', ['timeout' => 0]); }, InvalidArgumentException::class, 'timeout 0 is refused');
+    foreach (['INF' => INF, 'NAN' => NAN, '"1e999"' => '1e999'] as $label => $value) {
+        T::throws(function () use ($value) { new Client('k', ['timeout' => $value]); }, InvalidArgumentException::class, "timeout {$label} is refused (not a finite number)");
+        T::throws(function () use ($value) { new Client('k', ['connect_timeout' => $value]); }, InvalidArgumentException::class, "connect_timeout {$label} is refused");
+    }
     T::throws(function () { new Client('k', ['max_retries' => -1]); }, InvalidArgumentException::class, 'negative max_retries is refused');
     T::throws(function () { new Client("wv_live_x\n"); }, InvalidArgumentException::class, 'a key with a newline (copied from a file) is refused');
     T::throws(function () { new Client('k', ['account_id' => 'abc']); }, InvalidArgumentException::class, 'a non-numeric account_id is refused');
@@ -437,6 +441,20 @@ T::run('options and configuration', function () {
     $t = new FakeTransport(FakeTransport::json(201, ['object' => 'playback_token', 'vt' => \Wolvy\Wolvy::signViewerToken('secret-check', 60, 'right-secret', 'v')]), FakeTransport::json(201, ['object' => 'playback_token', 'vt' => \Wolvy\Wolvy::signViewerToken('secret-check', 60, 'right-secret', 'v')]));
     T::ok(fake_client($t, $s, ['viewer_sign_secret' => 'right-secret'])->viewerSignSecretIsCurrent('v'), 'viewerSignSecretIsCurrent(): true with the account\'s secret');
     T::ok(!fake_client($t, $s, ['viewer_sign_secret' => 'old-secret'])->viewerSignSecretIsCurrent('v'), 'viewerSignSecretIsCurrent(): false after a rotation');
+});
+
+T::run('per-call timeouts follow the constructor\'s rule', function () use ($VIDEO) {
+    $t = new FakeTransport(FakeTransport::json(200, $VIDEO));
+    $c = fake_client($t);
+    $c->videos->retrieve('a1b2c3d4e5f60718293a', ['timeout' => '2.5', 'connect_timeout' => 1]);
+    T::same($t->last()['options'], ['timeout' => 2.5, 'connect_timeout' => 1.0, 'ca_bundle' => null], 'given for one call, they reach the transport as seconds');
+    foreach (['timeout', 'connect_timeout'] as $name) {
+        foreach (['0' => 0, "''" => '', '-1' => -1, '"abc"' => 'abc', 'INF' => INF, 'NAN' => NAN] as $label => $value) {
+            T::throws(function () use ($c, $name, $value) { $c->videos->retrieve('a1b2c3d4e5f60718293a', [$name => $value]); }, InvalidArgumentException::class, "{$name} {$label} for one call is refused before sending (it would mean no timeout)", function () use ($t) {
+                return count($t->requests) === 1;
+            });
+        }
+    }
 });
 
 T::section('Client: results and pagination');
@@ -695,6 +713,11 @@ T::run('viewers->revokeDownloads()', function () {
     T::throws(function () use ($t) { fake_client($t)->viewers->revokeDownloads('  a/b  '); }, InvalidArgumentException::class, 'also once trimmed');
     T::throws(function () use ($t) { fake_client($t)->viewers->revokeDownloads(''); }, InvalidArgumentException::class, 'an empty id is refused');
     T::throws(function () use ($t) { fake_client($t)->viewers->revokeDownloads(" \t\n"); }, InvalidArgumentException::class, 'an id that is only spaces is refused');
+    foreach (['.', '..', ' .. '] as $id) {
+        T::throws(function () use ($t, $id) { fake_client($t)->viewers->revokeDownloads($id); }, InvalidArgumentException::class, 'the id ' . json_encode($id) . ' is refused before sending, saying why', function (\Throwable $e) use ($t) {
+            return $t->requests === [] && strpos($e->getMessage(), 'downloads cannot be revoked') !== false;
+        });
+    }
 
     $t = new FakeTransport(...array_fill(0, 4, FakeTransport::json(200, ['object' => 'downloads_revoked', 'viewer_id' => 'user-8813', 'revoked' => 1])));
     $c = fake_client($t);

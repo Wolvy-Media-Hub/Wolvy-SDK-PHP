@@ -56,7 +56,7 @@ use Wolvy\Model\WebhookEvent;
 class Client
 {
     /** This SDK's version, sent in the User-Agent. */
-    const VERSION = '2.1.0';
+    const VERSION = '2.1.1';
 
     const DEFAULT_BASE_URL = 'https://api.wolvy.net/v1';
 
@@ -196,10 +196,7 @@ class Client
         }
         $settings['base_url'] = rtrim($settings['base_url'], '/');
         foreach (['timeout', 'connect_timeout'] as $name) {
-            if (!is_numeric($settings[$name]) || (float) $settings[$name] <= 0) {
-                throw new InvalidArgumentException("{$name} must be a number of seconds above 0.");
-            }
-            $settings[$name] = (float) $settings[$name];
+            $settings[$name] = self::seconds($settings[$name], $name);
         }
         if (!is_int($settings['max_retries']) || $settings['max_retries'] < 0) {
             throw new InvalidArgumentException('max_retries must be an integer, 0 or more.');
@@ -552,8 +549,8 @@ class Client
         }
 
         $transportOptions = [
-            'timeout'         => isset($opts['timeout']) ? (float) $opts['timeout'] : $this->options['timeout'],
-            'connect_timeout' => isset($opts['connect_timeout']) ? (float) $opts['connect_timeout'] : $this->options['connect_timeout'],
+            'timeout'         => isset($opts['timeout']) ? self::seconds($opts['timeout'], 'timeout') : $this->options['timeout'],
+            'connect_timeout' => isset($opts['connect_timeout']) ? self::seconds($opts['connect_timeout'], 'connect_timeout') : $this->options['connect_timeout'],
             'ca_bundle'       => $this->options['ca_bundle'],
         ];
         $maxRetries = isset($opts['max_retries']) ? (int) $opts['max_retries'] : (int) $this->options['max_retries'];
@@ -675,6 +672,20 @@ class Client
             throw new ApiException('The Wolvy API answered with a body that is not JSON.', $response);
         }
         return WolvyObject::constructFrom($json);
+    }
+
+    /**
+     * A timeout option: a finite number of seconds above 0. 0, '' or a negative number would
+     * mean no timeout at all to cURL, so they are refused, as in the constructor.
+     *
+     * @param mixed $value
+     */
+    private static function seconds($value, string $name): float
+    {
+        if (!is_numeric($value) || !is_finite((float) $value) || (float) $value <= 0) {
+            throw new InvalidArgumentException("{$name} must be a number of seconds above 0.");
+        }
+        return (float) $value;
     }
 
     /** `wolvy-php/<version> PHP/<php version>` */

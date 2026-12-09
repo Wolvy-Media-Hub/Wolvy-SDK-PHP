@@ -4,6 +4,30 @@ All notable changes to `wolvy/wolvy-php`. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/).
 
+## 2.1.1 (2026-12-09)
+
+### Fixed
+
+- A `timeout` or `connect_timeout` given for one call (`['timeout' => …]` as the last argument of
+  a method) must be a number of seconds above 0, as in the constructor. `0`, `''` or a negative
+  number used to mean no timeout at all. Neither option accepts an infinite or NaN value any more,
+  in the constructor or per call; each throws `InvalidArgumentException`.
+
+### Security
+
+- Signing with `$allowDownload` refuses a viewer id of `.` or `..`, and
+  `$wolvy->viewers->revokeDownloads()` refuses it with a message that says why. Such an id cannot
+  be put in a URL path, so the downloads of that viewer could never be revoked. Tokens that only
+  stream are unchanged.
+- `verifyWebhook()` follows the same rules as the Node SDK: the signature is checked before the
+  time, so a forged delivery is reported as a signature mismatch whatever its timestamp; only the
+  first `t=` in the header counts (a later one used to replace it); and a negative `$now` throws
+  `InvalidArgumentException`.
+
+### Changed
+
+- The README names the dashboard page where API keys are created as Settings → API keys.
+
 ## 2.1.0 (2026-12-09)
 
 Offline downloads: viewers can download a video and watch it offline in your own apps built on the
