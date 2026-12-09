@@ -2,10 +2,10 @@
 /**
  * One SDK method per Developer API endpoint. The table below is the reference's endpoint list
  * (docs.wolvy.net/api/, 2026-12-08) plus the routes the API serves that the reference
- * does not list yet ($NOT_IN_DOCS_YET): every entry is called on a fake transport and must send
- * its method to its path. When the docs and the API source are checked out beside this
- * repository (or WOLVY_DOCS_API_JS / WOLVY_API_ROUTES point at them), the table is also compared
- * with both, so a new endpoint fails this test until the SDK has a method for it.
+ * does not list ($NOT_IN_DOCS_YET): every entry is called on a fake transport and must send
+ * its method to its path. When WOLVY_DOCS_API_JS names the docs' endpoint list (api.js) and
+ * WOLVY_API_ROUTES the API's route list, the table is also compared with them, so a new
+ * endpoint fails this test until the SDK has a method for it.
  */
 
 use Wolvy\Client;
@@ -106,8 +106,9 @@ T::run('the table matches the docs and the API source', function () use ($ENDPOI
         $mine[$id] = $method . ' ' . $path;
     }
 
-    $apiJs = getenv('WOLVY_DOCS_API_JS') ?: dirname(__DIR__, 3) . '/Wolvy-Docs-UI/src/data/api.js';
-    if (is_readable($apiJs)) {
+    $apiJs = (string) getenv('WOLVY_DOCS_API_JS');
+    if ($apiJs !== '') {
+        T::ok(is_readable($apiJs), 'WOLVY_DOCS_API_JS can be read', $apiJs);
         preg_match_all("/id: '([a-z-]+)',\s*method: '([A-Z]+)',\s*path: '([^']+)'/", (string) file_get_contents($apiJs), $m, PREG_SET_ORDER);
         $docs = [];
         foreach ($m as [, $id, $method, $path]) {
@@ -123,11 +124,12 @@ T::run('the table matches the docs and the API source', function () use ($ENDPOI
         ksort($sorted);
         T::same($sorted, $docs, 'identical to the endpoints of ' . realpath($apiJs));
     } else {
-        echo '  (skipped: the docs source was not found; set WOLVY_DOCS_API_JS)', PHP_EOL;
+        echo '  (skipped: set WOLVY_DOCS_API_JS to compare with the docs)', PHP_EOL;
     }
 
-    $routesFile = getenv('WOLVY_API_ROUTES') ?: dirname(__DIR__, 3) . '/Wolvy-APIs/app/routes.php';
-    if (is_readable($routesFile)) {
+    $routesFile = (string) getenv('WOLVY_API_ROUTES');
+    if ($routesFile !== '') {
+        T::ok(is_readable($routesFile), 'WOLVY_API_ROUTES can be read', $routesFile);
         preg_match_all("/\\\$router->(get|post|patch|put|delete)\s*\('([^']+)'|\\\$router->open\('([A-Z]+)',\s*'([^']+)'/", (string) file_get_contents($routesFile), $m, PREG_SET_ORDER);
         $routes = [];
         foreach ($m as $match) {
@@ -138,6 +140,6 @@ T::run('the table matches the docs and the API source', function () use ($ENDPOI
         sort($values);
         T::same($values, $routes, 'identical to the routes of ' . realpath($routesFile));
     } else {
-        echo '  (skipped: the API\'s route list was not found; set WOLVY_API_ROUTES)', PHP_EOL;
+        echo '  (skipped: set WOLVY_API_ROUTES to compare with the API\'s routes)', PHP_EOL;
     }
 });

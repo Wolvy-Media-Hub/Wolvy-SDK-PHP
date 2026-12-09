@@ -17,7 +17,12 @@
  *    once, and WOLVY_IT_UPSTREAM_LOG: the log of tests/integration/fake_upstream.php, which
  *    receives the deliveries (and answers the API's media-server and source-URL calls). Without
  *    them the real-delivery checks are skipped.
- *  - WOLVY_IT_DB_DSN (+ WOLVY_IT_DB_USER, WOLVY_IT_DB_PASS): read-only checks in the database.
+ *  - WOLVY_IT_DB_CMD: a command that reads one value from the local copy's database, run as
+ *    `<cmd> <read> <argument>`: request-user-agent <request id> (the User-Agent the API logged),
+ *    idempotent-answers <API key name> (how many answers the API stored for replay),
+ *    folders-named <name> (how many folders have that name). Without it those checks are skipped.
+ *  - WOLVY_ORIGIN_VIEWER_TOKEN: the player's own token check (tests/support/origin_verifier.php);
+ *    without it, tokens are checked with the SDK's ViewerToken::verify().
  *  - WOLVY_IT_SKIP_429_WAIT=1: skip the check that waits out a real Retry-After (up to 60 s).
  *
  * It changes data (folders, tags, captions, chapters, a webhook endpoint, an ingested video):
@@ -57,10 +62,20 @@ $V = $fx['video_ids'];
 $MISSING = '00000000000000000000';
 echo '  API: ', $BASE, PHP_EOL, '  verifier: ', WOLVY_ORIGIN_VERIFIER, PHP_EOL;
 
+/** One value read from the local copy's database by WOLVY_IT_DB_CMD, or null without it. */
 $db = null;
-if (getenv('WOLVY_IT_DB_DSN')) {
-    $db = new PDO(getenv('WOLVY_IT_DB_DSN'), getenv('WOLVY_IT_DB_USER') ?: 'root', getenv('WOLVY_IT_DB_PASS') ?: '', [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+if (getenv('WOLVY_IT_DB_CMD')) {
+    $db = function (string $read, string $argument): string {
+        exec(getenv('WOLVY_IT_DB_CMD') . ' ' . escapeshellarg($read) . ' ' . escapeshellarg($argument) . ' 2>&1', $output, $exit);
+        if ($exit !== 0) {
+            throw new RuntimeException("WOLVY_IT_DB_CMD {$read} failed ({$exit}): " . implode(' ', $output));
+        }
+        return trim(implode("\n", $output));
+    };
 }
+
+/** The player's own token check when WOLVY_ORIGIN_VIEWER_TOKEN names it, else the SDK's. */
+$verify = function_exists('verify_viewer_token') ? 'verify_viewer_token' : [\Wolvy\ViewerToken::class, 'verify'];
 
 $rec = new RecordingTransport();
 $wolvy = new Client($fx['api_key'], ['base_url' => $BASE, 'transport' => $rec, 'viewer_sign_secret' => $SECRET]);
@@ -95,10 +110,7 @@ T::run('health and account', function () use ($wolvy, $rec, $ACCOUNT, $db) {
     $requestId = $wolvy->getLastResponse()->getRequestId();
     T::ok(preg_match('/^req_[0-9a-f]{24}$/', (string) $requestId) === 1, 'X-Request-Id is a req_ id');
     if ($db !== null) {
-        $stmt = $db->prepare('SELECT user_agent, route, status FROM api_requests WHERE request_id = ?');
-        $stmt->execute([$requestId]);
-        $row = $stmt->fetch(PDO::FETCH_ASSOC);
-        T::same($row['user_agent'] ?? null, 'wolvy-php/' . Client::VERSION . ' PHP/' . PHP_VERSION, 'the API logged the SDK\'s User-Agent for that request');
+        T::same($db('request-user-agent', (string) $requestId), 'wolvy-php/' . Client::VERSION . ' PHP/' . PHP_VERSION, 'the API logged the SDK\'s User-Agent for that request');
     }
 
     $settings = $wolvy->account->retrievePlayerSettings();
@@ -170,21 +182,20 @@ T::run('retrieve, status, not found', function () use ($wolvy, $V, $ACCOUNT, $MI
 
 T::section('Integration: playback tokens are byte-identical');
 
-T::run('create a playback token, compare with local signing', function () use ($wolvy, $rec, $V, $ACCOUNT, $SECRET, $db, $make, $fx) {
+T::run('create a playback token, compare with local signing', function () use ($wolvy, $rec, $V, $ACCOUNT, $SECRET, $db, $make, $fx, $verify) {
     foreach ([['user-8813', 3600], ['  ünï/côdé 42  ', 600], ['<b>"quoted" & \'single\'</b>', 86400], [str_repeat('x', 64), 60]] as [$viewer, $ttl]) {
         $token = $wolvy->playback->createToken($V[0], ['viewer_id' => $viewer, 'ttl_seconds' => $ttl]);
         $exp = strtotime((string) $token->expires_at);
         $mine = Wolvy::signViewerToken($viewer, $ttl, $SECRET, $V[0], $exp - $ttl);
         $name = json_encode($viewer, JSON_UNESCAPED_UNICODE) . ", {$ttl} s";
         T::ok($token instanceof Model\PlaybackToken && $token->vt === $mine, "vt from the API === Wolvy::signViewerToken() for {$name}", $token->vt . ' vs ' . $mine);
-        T::same(verify_viewer_token($token->vt, $SECRET, $V[0]), trim($viewer), "the origin verifier accepts it ({$name})");
-        T::same([$token->bound_to_video, verify_viewer_token($token->vt, $SECRET, $V[1])], [true, null], "bound to its video ({$name})");
+        T::same($verify($token->vt, $SECRET, $V[0]), trim($viewer), "the token check accepts it ({$name})");
+        T::same([$token->bound_to_video, $verify($token->vt, $SECRET, $V[1])], [true, null], "bound to its video ({$name})");
     }
     T::ok($rec->last()['method'] === 'POST' && !isset($rec->last()['headers']['Idempotency-Key']), 'the token request carried no Idempotency-Key');
     if ($db !== null) {
         // These are the first POSTs of this key in the suite: four mints, no stored replay.
-        $stmt = $db->query("SELECT COUNT(*) FROM api_idempotency i JOIN user_api_keys k ON k.id = i.key_id WHERE k.name = 'sdk-it-all'");
-        T::same((int) $stmt->fetchColumn(), 0, 'so the API stored no idempotency row for the mints');
+        T::same($db('idempotent-answers', 'sdk-it-all'), '0', 'so the API stored no answer for replay for the mints');
     }
 
     $default = $wolvy->playback->createToken($V[1], ['viewer_id' => 'user-8813']);
@@ -198,7 +209,7 @@ T::run('create a playback token, compare with local signing', function () use ($
     $client = $make($fx['api_key'], ['transport' => $lossy, 'sleep' => function () {}]);
     $retried = $client->playback->createToken($V[0], ['viewer_id' => 'user-lost', 'ttl_seconds' => 600]);
     T::ok($lossy->count() === 2 && !isset($lossy->log[0]['headers']['Idempotency-Key']) && !isset($lossy->log[1]['headers']['Idempotency-Key']), 'a lost mint answer is retried without a key');
-    T::same(verify_viewer_token($retried->vt, $SECRET, $V[0]), 'user-lost', 'and the retried mint is a valid token');
+    T::same($verify($retried->vt, $SECRET, $V[0]), 'user-lost', 'and the retried mint is a valid token');
 
     $key = 'mint-' . bin2hex(random_bytes(6));
     $first = $wolvy->playback->createToken($V[0], ['viewer_id' => 'user-replay', 'ttl_seconds' => 600], ['idempotency_key' => $key]);
@@ -254,9 +265,7 @@ T::run('a lost answer is retried with the same key and replayed', function () us
     T::ok($again->id === $lossy->log[0]['response']->getJson()['id'] && $client->getLastResponse()->isIdempotentReplay(), 'retrying by hand with the same key returns the same folder');
     T::same(count($client->folders->list(['q' => $name])), 1, 'still one folder');
     if ($db !== null) {
-        $stmt = $db->prepare('SELECT COUNT(*) FROM folders WHERE name = ?');
-        $stmt->execute([$name]);
-        T::same((int) $stmt->fetchColumn(), 1, 'one row in the database');
+        T::same($db('folders-named', $name), '1', 'one folder in the database');
     }
 });
 
@@ -461,7 +470,7 @@ T::run('analytics and usage', function () use ($wolvy, $V) {
         $devices = $wolvy->analytics->devices(['from' => $from, 'to' => $to], ['max_retries' => 0]);
         T::ok($devices instanceof Model\AnalyticsDevices && is_array($devices->browsers), 'GET /v1/analytics/devices');
     } catch (ServerException $e) {
-        T::same($e->getErrorCode(), 'service_unavailable', 'GET /v1/analytics/devices: 503 until the viewer-analytics cron has run');
+        T::same($e->getErrorCode(), 'service_unavailable', 'GET /v1/analytics/devices: 503 on a copy without analytics data');
     }
     $va = $wolvy->analytics->video($V[0]);
     T::ok($va instanceof Model\VideoAnalytics && $va->sessions === 3 && $va->watch_time === 1020, 'GET /v1/videos/{id}/analytics: 3 played sessions, 1020 s', json_encode($va->toArray()));
@@ -488,17 +497,17 @@ T::run('sessions, viewers, security events', function () use ($wolvy, $fx, $V, $
 
     try {
         $viewers = $wolvy->viewers->list([], ['max_retries' => 0]);
-        T::ok($viewers instanceof Collection, 'GET /v1/viewers (' . count($viewers) . ' rows before the hourly rebuild)');
+        T::ok($viewers instanceof Collection, 'GET /v1/viewers (' . count($viewers) . ' viewers)');
         T::ok($wolvy->viewers->listSharing([], ['max_retries' => 0]) instanceof Collection, 'GET /v1/analytics/sharing');
         T::ok(is_array(iterator_to_array($wolvy->viewers->listSharingAll(['grade' => 'critical'], ['max_retries' => 0]), false)), 'listSharingAll() walks the report');
         try {
             $viewer = $wolvy->viewers->retrieve('user-8813', [], ['max_retries' => 0]);
             T::ok($viewer instanceof Model\Viewer, 'GET /v1/viewers/{viewer_id}');
         } catch (NotFoundException $e) {
-            T::same($e->getErrorCode(), 'viewer_not_found', 'GET /v1/viewers/{viewer_id}: 404 viewer_not_found until the hourly rebuild');
+            T::same($e->getErrorCode(), 'viewer_not_found', 'GET /v1/viewers/{viewer_id}: 404 viewer_not_found on a copy without viewer data');
         }
     } catch (ServerException $e) {
-        T::same($e->getErrorCode(), 'service_unavailable', 'viewer routes: 503 service_unavailable on this database');
+        T::same($e->getErrorCode(), 'service_unavailable', 'viewer routes: 503 service_unavailable on a copy without viewer data');
     }
 
     $events = $wolvy->securityEvents->list();
