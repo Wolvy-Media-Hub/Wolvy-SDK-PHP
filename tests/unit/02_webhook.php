@@ -84,6 +84,24 @@ T::run('headers', function () use ($SECRET, $T, $V1, $BODY) {
     T::throws(function () use ($BODY, $T, $V1) { Wolvy::verifyWebhook($BODY, "t={$T},v1={$V1}", ''); }, InvalidArgumentException::class, 'an empty secret is a usage error, not a bad signature');
 });
 
+T::run('the same rules as the Node SDK', function () use ($SECRET, $T, $V1, $BODY) {
+    $at = $T + 10;
+    T::ok(Wolvy::verifyWebhook($BODY, "t={$T},t=" . ($T + 1) . ",v1={$V1}", $SECRET, 300, $at) instanceof WebhookEvent, 'the first t= counts; a later one is ignored');
+    T::throws(function () use ($BODY, $SECRET, $T, $V1, $at) { Wolvy::verifyWebhook($BODY, 't=' . ($T + 1) . ",t={$T},v1={$V1}", $SECRET, 300, $at); }, SignatureVerificationException::class, 'a later t= cannot replace the first', function (\Throwable $e) {
+        return strpos($e->getMessage(), 'does not match') !== false;
+    });
+    T::throws(function () use ($BODY, $SECRET, $T, $V1, $at) { Wolvy::verifyWebhook($BODY, "t=abc,t={$T},v1={$V1}", $SECRET, 300, $at); }, SignatureVerificationException::class, 'an invalid first t= makes the header invalid', function (\Throwable $e) {
+        return strpos($e->getMessage(), 'no valid timestamp') !== false;
+    });
+    T::throws(function () use ($BODY, $SECRET, $V1, $at) { Wolvy::verifyWebhook($BODY, 't=' . str_repeat('1', 13) . ",v1={$V1}", $SECRET, 300, $at); }, SignatureVerificationException::class, 'a 13-digit t= is refused');
+    T::throws(function () use ($BODY, $SECRET, $T, $at) { Wolvy::verifyWebhook($BODY, "t={$T},v1=" . str_repeat('0', 64), $SECRET, 300, $T + 100000); }, SignatureVerificationException::class, 'the signature is checked before the time: a forged, stale delivery is a mismatch', function (\Throwable $e) {
+        return strpos($e->getMessage(), 'does not match') !== false;
+    });
+    T::throws(function () use ($BODY, $SECRET) { Wolvy::verifyWebhook($BODY, "t=1,v1=x", $SECRET, 300, -1); }, InvalidArgumentException::class, 'a negative now is a usage error');
+    $body = '{"id":null,"type":"video.ready"}';
+    T::throws(function () use ($body, $SECRET, $at) { Wolvy::verifyWebhook($body, Webhook::sign($body, $SECRET, $at), $SECRET, 300, $at); }, SignatureVerificationException::class, 'an event whose id is null is refused');
+});
+
 T::run('signed but not an event', function () use ($SECRET) {
     $at = 1790000000;
     foreach (['not JSON' => 'hello', 'a JSON list' => '[1,2]', 'no type' => '{"id":"evt_1"}'] as $label => $body) {

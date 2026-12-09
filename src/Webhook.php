@@ -23,17 +23,19 @@ final class Webhook
     const SIGNATURE_HEADER = 'Wolvy-Signature';
 
     /**
-     * Verifies a delivery and returns the decoded event.
+     * Verifies a delivery and returns the decoded event: first the signature, then the time,
+     * then that the body is a Wolvy event (a JSON object with an `id` and a string `type`). Only
+     * the header's first `t` counts, and it must be 1 to 12 digits; the same rules as the Node SDK.
      *
      * @param string      $rawBody         the exact bytes that arrived
      * @param string|null $signatureHeader the Wolvy-Signature header (null when absent)
      * @param string      $secret          the endpoint's whsec_… secret, as returned
      * @param int         $tolerance       seconds between `t` and your clock, either way; 0 or less
      *                                     turns the check off (to re-verify a stored delivery)
-     * @param int|null    $now             Unix time to check against (tests); default time()
+     * @param int|null    $now             Unix time to check against, 0 or more (tests); default time()
      *
      * @throws SignatureVerificationException the delivery must not be trusted
-     * @throws InvalidArgumentException       the secret is empty
+     * @throws InvalidArgumentException       the secret is empty, or $now is negative
      */
     public static function verify(
         string $rawBody,
@@ -47,6 +49,9 @@ final class Webhook
         if ($secretValue === '') {
             throw new InvalidArgumentException('The webhook signing secret is empty.');
         }
+        if ($now !== null && $now < 0) {
+            throw new InvalidArgumentException('now must be Unix seconds, 0 or more.');
+        }
         if ($signatureHeader === null || trim($signatureHeader) === '') {
             throw new SignatureVerificationException('The Wolvy-Signature header is missing.', $signatureHeader);
         }
@@ -57,16 +62,6 @@ final class Webhook
         }
         if ($signatures === []) {
             throw new SignatureVerificationException('The Wolvy-Signature header has no v1 signature.', $signatureHeader);
-        }
-
-        $now = $now !== null ? $now : time();
-        if ($tolerance > 0 && abs($now - (int) $timestamp) > $tolerance) {
-            throw new SignatureVerificationException(sprintf(
-                'The delivery was signed at %s, more than %d seconds from now (%d): refused as a possible replay.',
-                $timestamp,
-                $tolerance,
-                $now
-            ), $signatureHeader);
         }
 
         $expected = hash_hmac('sha256', $timestamp . '.' . $rawBody, $secretValue);
@@ -81,6 +76,16 @@ final class Webhook
                 'The signature does not match the body. Check the endpoint secret, and verify the raw body, not a re-encoded one.',
                 $signatureHeader
             );
+        }
+
+        $now = $now !== null ? $now : time();
+        if ($tolerance > 0 && abs($now - (int) $timestamp) > $tolerance) {
+            throw new SignatureVerificationException(sprintf(
+                'The delivery was signed at %s, more than %d seconds from now (%d): refused as a possible replay.',
+                $timestamp,
+                $tolerance,
+                $now
+            ), $signatureHeader);
         }
 
         $event = json_decode($rawBody, true);
@@ -110,13 +115,15 @@ final class Webhook
     }
 
     /**
-     * Splits "t=…,v1=…" into the timestamp and every v1 value. Unknown keys are ignored.
+     * Splits "t=…,v1=…" into the timestamp and every v1 value. Unknown keys are ignored. The
+     * first t counts: when it is not 1 to 12 digits, the header has no valid timestamp.
      *
      * @return array{0: string|null, 1: string[]}
      */
     private static function parseHeader(string $header): array
     {
         $timestamp = null;
+        $seenTimestamp = false;
         $signatures = [];
         foreach (explode(',', $header) as $part) {
             $pair = explode('=', trim($part), 2);
@@ -126,7 +133,10 @@ final class Webhook
             $key = trim($pair[0]);
             $value = trim($pair[1]);
             if ($key === 't') {
-                $timestamp = preg_match('/^\d{1,12}$/D', $value) === 1 ? $value : null;
+                if (!$seenTimestamp) {
+                    $seenTimestamp = true;
+                    $timestamp = preg_match('/^\d{1,12}$/D', $value) === 1 ? $value : null;
+                }
             } elseif ($key === 'v1' && $value !== '') {
                 $signatures[] = $value;
             }
